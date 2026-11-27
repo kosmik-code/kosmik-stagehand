@@ -5,6 +5,9 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
+use crate::config::{App, ChangeError};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -135,6 +138,7 @@ struct AppState {
     hosts: HashSet<String>,
     origins: HashSet<String>,
     hotkeys: Arc<crate::hotkeys::Hotkeys>,
+    config: Arc<crate::config::Config>,
 }
 
 impl AppState {
@@ -144,6 +148,7 @@ impl AppState {
             "version": crate::VERSION,
             "update": self.update.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             "hotkeys": self.hotkeys.view(),
+            "config": self.config.view(),
         })
     }
 
@@ -151,12 +156,117 @@ impl AppState {
         Ok(json_reply(status, &self.state()))
     }
 
-    async fn api(&self, method: &Method, path: &str, _req: Request) -> Res {
-        match (method.as_str(), path) {
-            ("GET", "/api/state") => self.ok(200),
+    /// Answers a config change with the full state, or why it was refused.
+    fn changed<T>(&self, r: Result<T, ChangeError>) -> Res {
+        r.map_err(HttpError::from)?;
+        self.ok(200)
+    }
+
+    async fn api(&self, method: &Method, path: &str, req: Request) -> Res {
+        let segs: Vec<&str> = path.trim_start_matches("/api/").split('/').collect();
+        let cfg = &self.config;
+        match (method.as_str(), segs.as_slice()) {
+            ("GET", ["state"]) => self.ok(200),
+            ("GET", ["presets"]) => Ok(json_reply(200, &crate::presets::view_all())),
+            ("POST", ["apps"]) => {
+                let body = read_json(req).await?;
+                let app = match body.get("preset") {
+                    Some(key) => {
+                        let p = key.as_str().and_then(crate::presets::find).ok_or_else(|| HttpError::new(404, "not found"))?;
+                        p.to_app(p.found_path())
+                    }
+                    None => serde_json::from_value::<App>(body).map_err(|_| invalid("app: invalid_type".into()))?,
+                };
+                self.changed(cfg.update(|c| Ok(c.add_app(app))))
+            }
+            ("PUT", ["apps", id]) => {
+                let body = read_json(req).await?;
+                self.changed(cfg.update(|c| {
+                    let next: App = merged(c.app(id)?, &body, &format!("app:{id}"))?;
+                    *c.app_mut(id)? = App { id: id.to_string(), ..next };
+                    Ok(())
+                }))
+            }
+            ("DELETE", ["apps", id]) => self.changed(cfg.update(|c| c.remove_app(id))),
+            ("POST", ["apps", id, "move"]) => {
+                let body = read_json(req).await?;
+                let to = body["to"].as_u64().ok_or_else(|| invalid("to: invalid_type".into()))?;
+                self.changed(cfg.update(|c| c.move_app(id, usize::try_from(to).unwrap_or(usize::MAX))))
+            }
+            ("POST", ["profiles"]) => {
+                let body = read_json(req).await?;
+                let name = body["name"].as_str().unwrap_or("").trim().to_string();
+                self.changed(cfg.update(|c| Ok(c.add_profile(&name))))
+            }
+            ("POST", ["profiles", "active"]) => {
+                let body = read_json(req).await?;
+                let id = body["id"].as_str().unwrap_or("").to_string();
+                self.changed(cfg.update(|c| c.set_active(&id)))
+            }
+            ("PUT", ["profiles", id]) => {
+                let body = read_json(req).await?;
+                self.changed(cfg.update(|c| {
+                    let p = c.profile_mut(id)?;
+                    if let Some(name) = body.get("name") {
+                        p.name = name.as_str().ok_or_else(|| ChangeError::Invalid(vec![format!("profile:{id}.name: invalid_type")]))?.trim().to_string();
+                    }
+                    if let Some(apps) = body.get("apps") {
+                        let list: Vec<String> = serde_json::from_value(apps.clone()).map_err(|_| ChangeError::Invalid(vec![format!("profile:{id}.apps: invalid_type")]))?;
+                        p.apps.clear();
+                        for a in list {
+                            if !p.apps.contains(&a) {
+                                p.apps.push(a);
+                            }
+                        }
+                    }
+                    Ok(())
+                }))
+            }
+            ("DELETE", ["profiles", id]) => self.changed(cfg.update(|c| c.remove_profile(id))),
+            ("PUT", ["settings"]) => {
+                let body = read_json(req).await?;
+                self.changed(cfg.update(|c| {
+                    if let Some(obs) = body.get("obs") {
+                        c.obs = merged(&c.obs, obs, "obs")?;
+                    }
+                    if let Some(pf) = body.get("preflight") {
+                        c.preflight = merged(&c.preflight, pf, "preflight")?;
+                    }
+                    Ok(())
+                }))
+            }
             _ => Err(HttpError::new(404, "not found")),
         }
     }
+}
+
+fn invalid(error: String) -> HttpError {
+    HttpError::from(ChangeError::Invalid(vec![error]))
+}
+
+impl From<ChangeError> for HttpError {
+    fn from(e: ChangeError) -> Self {
+        match e {
+            ChangeError::NotFound(_) => HttpError::new(404, "not found"),
+            ChangeError::Invalid(errors) => HttpError::with(400, "invalid data", json!({ "errors": errors })),
+            ChangeError::Io(msg) => {
+                crate::log::line(format!("config.json could not be saved: {msg}"));
+                HttpError::new(500, "could not save")
+            }
+        }
+    }
+}
+
+/// `current` with the fields of the `patch` object laid over it ("id" is never taken from it).
+fn merged<T: Serialize + DeserializeOwned>(current: &T, patch: &Value, at: &str) -> Result<T, ChangeError> {
+    let bad = || ChangeError::Invalid(vec![format!("{at}: invalid_type")]);
+    let (Ok(Value::Object(mut base)), Some(patch)) = (serde_json::to_value(current), patch.as_object()) else { return Err(bad()) };
+    for (k, v) in patch {
+        if k != "id" {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    serde_json::from_value(Value::Object(base)).map_err(|_| bad())
 }
 
 async fn route(st: &AppState, req: Request) -> Res {
@@ -220,6 +330,7 @@ async fn handle(State(st): State<Arc<AppState>>, req: Request) -> Response {
 pub struct ServerOptions {
     pub public: PublicFiles,
     pub hotkeys: Arc<crate::hotkeys::Hotkeys>,
+    pub config: Arc<crate::config::Config>,
 }
 
 pub struct ServerHandle {
@@ -254,7 +365,7 @@ pub async fn start_server(listener: TcpListener, opts: ServerOptions) -> std::io
     let port = listener.local_addr()?.port();
     let hosts: HashSet<String> = [format!("127.0.0.1:{port}"), format!("localhost:{port}")].into();
     let origins = hosts.iter().map(|h| format!("http://{h}")).collect();
-    let state = Arc::new(AppState { public: opts.public, update: Mutex::new(Value::Null), installer: Mutex::new(None), hosts, origins, hotkeys: opts.hotkeys });
+    let state = Arc::new(AppState { public: opts.public, update: Mutex::new(Value::Null), installer: Mutex::new(None), hosts, origins, hotkeys: opts.hotkeys, config: opts.config });
     let app = axum::Router::new().fallback(handle).with_state(state.clone());
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -294,7 +405,8 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hotkeys = crate::hotkeys::Hotkeys::load(dir.path(), &crate::HOTKEYS);
-        let srv = start_server(listener, ServerOptions { public: PublicFiles::Embedded(&crate::PUBLIC), hotkeys }).await.unwrap();
+        let config = crate::config::Config::load(dir.path());
+        let srv = start_server(listener, ServerOptions { public: PublicFiles::Embedded(&crate::PUBLIC), hotkeys, config }).await.unwrap();
         Ctx { url: srv.url.clone(), port: srv.port, srv, http: reqwest::Client::new(), dir }
     }
 
@@ -332,5 +444,197 @@ pub mod tests {
         assert_eq!(c.call(M::GET, "/../Cargo.toml", None).send().await.unwrap().status(), 404);
         assert_eq!(c.call(M::GET, "/api/nothing", None).send().await.unwrap().status(), 404);
         assert_eq!(c.json(M::POST, "/api/update/install", None).await.0, 409);
+        let r = c.http.post(format!("{}/api/apps", c.url)).header("Content-Type", "application/json").body(r#"{"preset":"streamerbot"}"#).send().await.unwrap();
+        assert_eq!(r.status(), 403);
+    }
+
+    // ------------------------------------------------------------ config API
+
+    fn custom(name: &str) -> Value {
+        json!({ "name": name, "path": format!(r"C:\Tools\{name}.exe"), "args": ["--quiet"] })
+    }
+
+    impl Ctx {
+        fn disk(&self) -> Vec<u8> {
+            std::fs::read(self.dir.path().join("config.json")).unwrap()
+        }
+        async fn config(&self) -> Value {
+            self.json(M::GET, "/api/state", None).await.1["config"].clone()
+        }
+        async fn ok(&self, method: M, p: &str, body: Option<Value>) -> Value {
+            let (status, s) = self.json(method, p, body.clone()).await;
+            assert_eq!(status, 200, "{p} {body:?}: {s}");
+            s["config"].clone()
+        }
+        /// The change is refused with `status` (and `error` in the list for 400), and nothing moved.
+        async fn refused(&self, method: M, p: &str, body: Value, status: u16, error: &str) {
+            let (disk, before) = (self.disk(), self.config().await);
+            let (got, res) = self.json(method, p, Some(body.clone())).await;
+            assert_eq!(got, status, "{p} {body}: {res}");
+            if status == 400 {
+                assert_eq!(res["error"], "invalid data", "{p} {body}");
+                let errs: Vec<&str> = res["errors"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+                assert!(errs.contains(&error), "{p} {body}: want {error}, got {errs:?}");
+            }
+            assert_eq!(self.disk(), disk, "file changed: {p} {body}");
+            assert_eq!(self.config().await, before, "state changed: {p} {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_changes_are_refused_and_change_nothing() {
+        let c = serve().await;
+        c.ok(M::POST, "/api/apps", Some(custom("Tool"))).await;
+        let long = "x".repeat(61);
+        let cases = [
+            (json!({ "name": "" }), "app:tool.name: required"),
+            (json!({ "name": long }), "app:tool.name: too_long"),
+            (json!({ "path": "", "enabled": true }), "app:tool.path: required"),
+            (json!({ "window": "maximized" }), "app:tool.window: invalid_choice"),
+            (json!({ "wait": { "kind": "magic" } }), "app:tool.wait.kind: invalid_choice"),
+            (json!({ "wait": { "kind": "port", "value": "70000" } }), "app:tool.wait.value: out_of_range"),
+            (json!({ "wait": { "kind": "port", "value": "0" } }), "app:tool.wait.value: out_of_range"),
+            (json!({ "wait": { "kind": "port", "value": "web" } }), "app:tool.wait.value: not_a_number"),
+            (json!({ "wait": { "kind": "url", "value": "ftp://x" } }), "app:tool.wait.value: invalid_url"),
+            (json!({ "wait": { "kind": "delay", "value": "601" } }), "app:tool.wait.value: out_of_range"),
+            (json!({ "wait": { "kind": "process", "timeout_secs": 0 } }), "app:tool.wait.timeout_secs: out_of_range"),
+            (json!({ "wait": { "kind": "process", "timeout_secs": 601 } }), "app:tool.wait.timeout_secs: out_of_range"),
+            (json!({ "close_timeout_secs": 0 }), "app:tool.close_timeout_secs: out_of_range"),
+            (json!({ "close_timeout_secs": 121 }), "app:tool.close_timeout_secs: out_of_range"),
+            (json!({ "on_obs_close": "kill" }), "app:tool.on_obs_close: invalid_choice"),
+            (json!({ "open_url": "javascript:alert(1)" }), "app:tool.open_url: invalid_url"),
+            (json!({ "enabled": "yes" }), "app:tool: invalid_type"),
+        ];
+        for (body, error) in cases {
+            c.refused(M::PUT, "/api/apps/tool", body, 400, error).await;
+        }
+        // The limits are reached through valid steps, then the next one is refused.
+        for i in 2..=30 {
+            c.ok(M::POST, "/api/apps", Some(custom(&format!("Tool {i}")))).await;
+        }
+        c.refused(M::POST, "/api/apps", custom("One too many"), 400, "apps: too_many").await;
+        for i in 2..=10 {
+            c.ok(M::POST, "/api/profiles", Some(json!({ "name": format!("Profile {i}") }))).await;
+        }
+        c.refused(M::POST, "/api/profiles", json!({ "name": "Eleven" }), 400, "profiles: too_many").await;
+        c.refused(M::PUT, "/api/profiles/stream", json!({ "name": " " }), 400, "profile:stream.name: required").await;
+        c.refused(M::PUT, "/api/profiles/stream", json!({ "apps": ["tool", "nope"] }), 400, "profile:stream.apps: unknown_app").await;
+        c.refused(M::PUT, "/api/settings", json!({ "obs": { "on_close": "sometimes" } }), 400, "obs.on_close: invalid_choice").await;
+        c.refused(M::PUT, "/api/settings", json!({ "preflight": { "min_free_gb": 10001 } }), 400, "preflight.min_free_gb: out_of_range").await;
+        // Unknown ids are 404 and change nothing either.
+        c.refused(M::PUT, "/api/apps/nope", json!({ "name": "X" }), 404, "").await;
+        c.refused(M::DELETE, "/api/apps/nope", json!({}), 404, "").await;
+        c.refused(M::POST, "/api/apps/nope/move", json!({ "to": 0 }), 404, "").await;
+        c.refused(M::POST, "/api/apps", json!({ "preset": "nope" }), 404, "").await;
+        c.refused(M::PUT, "/api/profiles/nope", json!({ "name": "X" }), 404, "").await;
+        c.refused(M::DELETE, "/api/profiles/nope", json!({}), 404, "").await;
+        c.refused(M::POST, "/api/profiles/active", json!({ "id": "nope" }), 404, "").await;
+    }
+
+    #[tokio::test]
+    async fn presets_fill_the_entry_and_join_the_active_profile() {
+        let c = serve().await;
+        let (status, presets) = c.json(M::GET, "/api/presets", None).await;
+        assert_eq!(status, 200);
+        let keys: Vec<&str> = presets.as_array().unwrap().iter().map(|p| p["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, ["streamerbot", "speakerbot", "kosmik-voice", "kosmik-layouts", "streamlinkr"]);
+        let voice = &presets[2];
+        assert_eq!((voice["name"].as_str(), voice["exe"].as_str()), (Some("Kosmik Voice"), Some("kosmik-voice.exe")));
+        assert_eq!(voice["open_url"], "http://127.0.0.1:7429/editor/");
+        assert_eq!(voice["wait"]["kind"], "process");
+        assert!(voice["found_path"].is_null() || voice["found_path"].as_str().unwrap().ends_with("kosmik-voice.exe"));
+
+        let cfg = c.ok(M::POST, "/api/profiles", Some(json!({ "name": "Recording only" }))).await;
+        assert_eq!(cfg["profiles"][1], json!({ "id": "recording-only", "name": "Recording only", "apps": [] }));
+        c.ok(M::POST, "/api/profiles/active", Some(json!({ "id": "recording-only" }))).await;
+        let cfg = c.ok(M::POST, "/api/apps", Some(json!({ "preset": "kosmik-voice" }))).await;
+        let app = &cfg["apps"][0];
+        assert_eq!(app["id"], "kosmik-voice");
+        assert_eq!(app["name"], "Kosmik Voice");
+        assert_eq!(app["open_url"], "http://127.0.0.1:7429/editor/");
+        assert_eq!(app["wait"]["kind"], "process");
+        assert_eq!(app["path"], voice["found_path"].as_str().unwrap_or(""));
+        assert_eq!(app["enabled"], !voice["found_path"].is_null());
+        assert_eq!(cfg["profiles"][1]["apps"], json!(["kosmik-voice"]));
+        assert_eq!(cfg["profiles"][0]["apps"], json!([]));
+        let cfg = c.ok(M::POST, "/api/apps", Some(json!({ "preset": "kosmik-voice" }))).await;
+        assert_eq!(cfg["apps"][1]["id"], "kosmik-voice-2");
+        let cfg = c.ok(M::POST, "/api/apps", Some(json!({ "preset": "streamerbot" }))).await;
+        assert_eq!((cfg["apps"][2]["id"].as_str(), cfg["apps"][2]["path"].as_str(), cfg["apps"][2]["enabled"].as_bool()), (Some("streamer-bot"), Some(""), Some(false)));
+        let saved: Value = serde_json::from_slice(&c.disk()).unwrap();
+        assert_eq!(saved["apps"], cfg["apps"]);
+    }
+
+    #[tokio::test]
+    async fn edit_move_and_delete_programs() {
+        let c = serve().await;
+        for name in ["One", "Two", "Three"] {
+            c.ok(M::POST, "/api/apps", Some(custom(name))).await;
+        }
+        let cfg = c.ok(M::POST, "/api/apps/three/move", Some(json!({ "to": 0 }))).await;
+        let ids = |cfg: &Value| cfg["apps"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(&cfg), ["three", "one", "two"]);
+        let cfg = c.ok(M::POST, "/api/apps/three/move", Some(json!({ "to": 99 }))).await;
+        assert_eq!(ids(&cfg), ["one", "two", "three"]);
+
+        let edit = json!({ "id": "renamed", "name": "Uno", "cwd": r"D:\Work", "window": "minimized", "wait": { "kind": "port", "value": "8080", "timeout_secs": 45 }, "on_obs_close": "close", "close_timeout_secs": 20, "kill_if_stuck": true, "restart_on_crash": true, "open_url": "http://127.0.0.1:9000/" });
+        let cfg = c.ok(M::PUT, "/api/apps/one", Some(edit)).await;
+        let one = &cfg["apps"][0];
+        assert_eq!(one["id"], "one");
+        assert_eq!(one["name"], "Uno");
+        assert_eq!(one["path"], r"C:\Tools\One.exe");
+        assert_eq!(one["args"], json!(["--quiet"]));
+        assert_eq!(one["wait"], json!({ "kind": "port", "value": "8080", "timeout_secs": 45 }));
+        assert_eq!((one["window"].as_str(), one["on_obs_close"].as_str(), one["kill_if_stuck"].as_bool()), (Some("minimized"), Some("close"), Some(true)));
+        // A switched-off entry may have no program yet.
+        let cfg = c.ok(M::PUT, "/api/apps/two", Some(json!({ "enabled": false, "path": "" }))).await;
+        assert_eq!((cfg["apps"][1]["enabled"].as_bool(), cfg["apps"][1]["path"].as_str()), (Some(false), Some("")));
+
+        c.ok(M::POST, "/api/profiles", Some(json!({ "name": "Testing" }))).await;
+        let cfg = c.ok(M::PUT, "/api/profiles/testing", Some(json!({ "name": "Tests", "apps": ["two", "one", "two"] }))).await;
+        assert_eq!(cfg["profiles"][1], json!({ "id": "testing", "name": "Tests", "apps": ["two", "one"] }));
+        let cfg = c.ok(M::DELETE, "/api/apps/two", None).await;
+        assert_eq!(ids(&cfg), ["one", "three"]);
+        assert_eq!(cfg["profiles"][0]["apps"], json!(["one", "three"]));
+        assert_eq!(cfg["profiles"][1]["apps"], json!(["one"]));
+        let saved: Value = serde_json::from_slice(&c.disk()).unwrap();
+        assert_eq!(saved["profiles"], cfg["profiles"]);
+    }
+
+    #[tokio::test]
+    async fn profiles_switch_and_the_last_one_stays() {
+        let c = serve().await;
+        c.ok(M::POST, "/api/profiles", Some(json!({ "name": "Recording only" }))).await;
+        c.ok(M::POST, "/api/profiles", Some(json!({ "name": "Testing" }))).await;
+        let cfg = c.ok(M::POST, "/api/profiles/active", Some(json!({ "id": "testing" }))).await;
+        assert_eq!(cfg["active_profile"], "testing");
+        let cfg = c.ok(M::DELETE, "/api/profiles/testing", None).await;
+        assert_eq!(cfg["active_profile"], "stream");
+        let cfg = c.ok(M::DELETE, "/api/profiles/recording-only", None).await;
+        assert_eq!(cfg["active_profile"], "stream");
+        c.refused(M::DELETE, "/api/profiles/stream", json!({}), 400, "profiles: last_profile").await;
+        let saved: Value = serde_json::from_slice(&c.disk()).unwrap();
+        assert_eq!(saved["active_profile"], "stream");
+    }
+
+    #[tokio::test]
+    async fn settings_change_and_the_hooks_token_stays_private() {
+        let c = serve().await;
+        let token = serde_json::from_slice::<Value>(&c.disk()).unwrap()["hooks_token"].as_str().unwrap().to_string();
+        assert!(token.len() >= 32);
+        let before = c.config().await;
+        let body = json!({ "obs": { "on_close": "ask", "args": ["--startreplaybuffer"] }, "preflight": { "min_free_gb": 50, "drive": "D:" } });
+        let cfg = c.ok(M::PUT, "/api/settings", Some(body)).await;
+        assert_eq!(cfg["obs"], json!({ "path": before["obs"]["path"], "args": ["--startreplaybuffer"], "on_close": "ask" }));
+        assert_eq!(cfg["preflight"], json!({ "min_free_gb": 50, "drive": "D:" }));
+        let cfg = c.ok(M::PUT, "/api/settings", Some(json!({ "preflight": { "min_free_gb": 0 } }))).await;
+        assert_eq!(cfg["preflight"], json!({ "min_free_gb": 0, "drive": "D:" }));
+        assert_eq!(cfg["obs"]["on_close"], "ask");
+        let saved: Value = serde_json::from_slice(&c.disk()).unwrap();
+        assert_eq!(saved["preflight"], cfg["preflight"]);
+        assert_eq!(saved["hooks_token"], token.as_str());
+        let text = c.call(M::GET, "/api/state", None).send().await.unwrap().text().await.unwrap();
+        assert!(!text.contains(&token) && !text.contains("hooks_token"));
+        assert!(cfg.get("hooks_token").is_none());
     }
 }

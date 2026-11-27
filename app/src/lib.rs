@@ -1,8 +1,10 @@
 //! Kosmik Stagehand backend: watches for OBS, starts the stream software in order, and serves the
 //! control page. The tray app (main.rs) is a thin shell around `start`.
 
+pub mod config;
 pub mod hotkeys;
 pub mod log;
+pub mod presets;
 pub mod server;
 
 use include_dir::{Dir, include_dir};
@@ -49,6 +51,7 @@ pub struct App {
     pub data_dir: PathBuf,
     pub server: Arc<server::ServerHandle>,
     pub hotkeys: Arc<hotkeys::Hotkeys>,
+    pub config: Arc<config::Config>,
 }
 
 #[derive(Debug)]
@@ -78,11 +81,12 @@ pub async fn start(opts: Options) -> Result<App, StartError> {
         if e.kind() == std::io::ErrorKind::AddrInUse || e.raw_os_error() == Some(10013) { StartError::PortBusy(opts.port) } else { other(e) }
     })?;
     let hotkeys = hotkeys::Hotkeys::load(&opts.data_dir, &HOTKEYS);
+    let config = config::Config::load(&opts.data_dir);
     let public = match opts.public_dir {
         Some(dir) => server::PublicFiles::Disk(dir),
         None => server::PublicFiles::Embedded(&PUBLIC),
     };
-    let server = Arc::new(server::start_server(listener, server::ServerOptions { public, hotkeys: hotkeys.clone() }).await.map_err(other)?);
+    let server = Arc::new(server::start_server(listener, server::ServerOptions { public, hotkeys: hotkeys.clone(), config: config.clone() }).await.map_err(other)?);
     log::line(format!("Control page: {}/", server.url));
-    Ok(App { url: server.url.clone(), data_dir: opts.data_dir, server, hotkeys })
+    Ok(App { url: server.url.clone(), data_dir: opts.data_dir, server, hotkeys, config })
 }
