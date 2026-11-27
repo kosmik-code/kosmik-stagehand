@@ -1,0 +1,60 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Kosmik Stagehand",
+  "mainBinaryName": "kosmik-stagehand",
+  "identifier": "com.kosmik.stagehand",
+  "build": {
+    "frontendDist": "dist"
+  },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": false,
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "publisher": "Kosmik",
+    "homepage": "https://github.com/kosmik-code/kosmik-stagehand",
+    "copyright": "© 2026 Kosmik. MIT license.",
+    "category": "Utility",
+    "shortDescription": "Starts your stream software when OBS opens",
+    "longDescription": "Runs in the tray, notices when OBS opens and starts Streamer.bot, Speaker.bot and the rest of your stream software in order, safely. Shows what is running and checks your setup before you go live.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "skip"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "English",
+          "Spanish"
+        ],
+        "displayLanguageSelector": false,
+        "installerHooks": "windows/hooks.nsh"
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERCREJFNzEzMDQ3MTA0QzkKUldUSkJIRUVFK2ZiMjQ5QTVDMUhLSGlKR2xmbkk1RWJoYjR5bUN4RjYvSG95U2ZReWpaZ2JUbUIK",
+      "endpoints": [
+        "https://github.com/kosmik-code/kosmik-stagehand/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

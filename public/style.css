@@ -1,0 +1,48 @@
+/* Kosmik Stagehand: page layout and the parts only this app has. Colours, type, frames and controls come from
+   kosmik-ui.css (shared with Kosmik Voice and Kosmik Layouts). Use its tokens only, so every look works. */
+
+/* ---------- top bar ---------- */
+.bar { gap: 14px; flex-wrap: wrap; }
+.bar #obs { min-width: 0; flex: 0 1 auto; max-width: 320px; }
+.bar .k-menu { margin-left: auto; }
+.bar button { white-space: nowrap; flex: none; }
+
+.layout {
+  display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr); gap: 18px; align-items: start;
+  max-width: 1320px; margin: 0 auto; padding: 18px max(16px, env(safe-area-inset-right, 0px)) 32px max(16px, env(safe-area-inset-left, 0px));
+}
+.col { display: grid; gap: 16px; min-width: 0; }
+
+.field { display: grid; gap: 5px; min-width: 0; align-content: start; }
+.field > label { font: 600 12.5px var(--font); color: var(--muted); display: flex; align-items: center; gap: 8px; }
+:root[data-ui="pixel"] .field > label { font: 700 12px var(--mono); }
+.field.has-error input { box-shadow: inset 0 0 0 1px var(--bad); }
+:root[data-ui="pixel"] .field.has-error input { box-shadow: inset 0 0 0 2px var(--bad); }
+.stack { display: grid; gap: 14px; }
+label.check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.msg { margin: 0; font-size: 13px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.row-between { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.row-between h2 { margin: 0; }
+.row-between .hint { margin: 0; }
+.hint.rule { margin: -4px 0 14px; }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.range-row { display: flex; align-items: center; gap: 12px; }
+.range-row input[type="number"] { width: 92px; flex: none; }
+
+/* ---------- update banner (installed app) ---------- */
+.update-banner {
+  --edge: var(--ok); --shadow: none; --hair: color-mix(in srgb, var(--ok) 45%, var(--line));
+  max-width: 1288px; margin: 16px auto 0; padding: 10px 14px; background: var(--surface);
+  width: calc(100% - 2 * max(16px, env(safe-area-inset-left, 0px)));
+  display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center;
+}
+.update-banner strong { color: var(--ok); }
+
+/* Hotkeys: the keys as key caps, with Change / Default / Off next to them. */
+.hk-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.hk-row:first-child { border-top: 0; }
+
+/* ---------- panels ---------- */
+[data-panel][hidden] { display: none; }
+.empty { color: var(--muted); margin: 0; }
