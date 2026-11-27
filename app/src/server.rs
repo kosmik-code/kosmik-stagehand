@@ -153,6 +153,7 @@ impl AppState {
             "config": self.config.view(),
             "obs": self.engine.obs_view(),
             "engine": self.engine.view(),
+            "close_prompt": self.engine.prompt_view(),
         })
     }
 
@@ -199,6 +200,12 @@ impl AppState {
             }
             ("DELETE", ["apps", id]) => self.changed(cfg.update(|c| c.remove_app(id))),
             ("POST", ["apps", id, "start"]) => self.started(self.engine.start_app(id)),
+            ("POST", ["apps", id, "close"]) => self.started(self.engine.close_app(id)),
+            ("POST", ["apps", id, "restart"]) => self.started(self.engine.restart_app(id)),
+            ("POST", ["close", "answer"]) => {
+                let body = read_json(req).await?;
+                self.started(self.engine.answer_close(body.get("close").and_then(Value::as_bool)))
+            }
             ("POST", ["start", "everything"]) => self.started(self.engine.start_everything()),
             ("POST", ["start", "programs"]) => self.started(self.engine.start_programs()),
             ("POST", ["apps", id, "move"]) => {
@@ -263,6 +270,9 @@ impl From<StartError> for HttpError {
             StartError::Busy => HttpError::new(409, "a start is already running"),
             StartError::NotFound => HttpError::new(404, "not found"),
             StartError::Invalid(error) => invalid(error),
+            StartError::Closing => HttpError::new(409, "programs are being closed"),
+            StartError::NotRunning => HttpError::new(409, "not_running"),
+            StartError::NoPrompt => HttpError::new(409, "no close question is open"),
         }
     }
 }
@@ -409,6 +419,7 @@ pub mod tests {
         http: reqwest::Client,
         pub dir: tempfile::TempDir,
         pub fake: Arc<crate::procs::fake::FakeOs>,
+        pub engine: Arc<Engine>,
     }
 
     impl Ctx {
@@ -434,8 +445,8 @@ pub mod tests {
         // Never the real Windows calls here: a test must not start OBS or anything else.
         let fake = crate::procs::fake::FakeOs::new();
         let engine = Engine::new(fake.clone(), config.clone(), std::time::Duration::from_secs(1));
-        let srv = start_server(listener, ServerOptions { public: PublicFiles::Embedded(&crate::PUBLIC), hotkeys, config, engine }).await.unwrap();
-        Ctx { url: srv.url.clone(), port: srv.port, srv, http: reqwest::Client::new(), dir, fake }
+        let srv = start_server(listener, ServerOptions { public: PublicFiles::Embedded(&crate::PUBLIC), hotkeys, config, engine: engine.clone() }).await.unwrap();
+        Ctx { url: srv.url.clone(), port: srv.port, srv, http: reqwest::Client::new(), dir, fake, engine }
     }
 
     pub async fn raw_status(port: u16, host: &str, path: &str) -> u16 {
@@ -691,5 +702,59 @@ pub mod tests {
         let s = c.json(M::GET, "/api/state", None).await.1;
         assert_eq!((s["engine"]["apps"][0]["id"].as_str(), s["engine"]["apps"][0]["state"].as_str()), (Some("slow"), Some("starting")));
         assert_eq!(c.fake.count(r"C:\T\slow.exe"), 1);
+    }
+
+    // ------------------------------------------------------------ close API
+
+    #[tokio::test]
+    async fn close_actions_answer_with_the_state_and_refuse_with_404_409_and_400() {
+        let c = serve().await;
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        assert!(s.as_object().unwrap().contains_key("close_prompt") && s["close_prompt"].is_null(), "{s}");
+        let (status, body) = c.json(M::POST, "/api/close/answer", Some(json!({ "close": true }))).await;
+        assert_eq!((status, body["error"].as_str()), (409, Some("no close question is open")));
+        for p in ["/api/apps/nope/close", "/api/apps/nope/restart"] {
+            assert_eq!(c.json(M::POST, p, None).await.0, 404, "{p}");
+        }
+        c.ok(M::POST, "/api/apps", Some(json!({ "name": "Tool", "path": r"C:\T\tool.exe", "wait": { "kind": "process", "timeout_secs": 5 } }))).await;
+        for p in ["/api/apps/tool/close", "/api/apps/tool/restart"] {
+            let (status, body) = c.json(M::POST, p, None).await;
+            assert_eq!((status, body["error"].as_str()), (409, Some("not_running")), "{p}");
+        }
+        // OBS opens (the watcher starts Tool) and closes with "ask me".
+        c.ok(M::PUT, "/api/settings", Some(json!({ "obs": { "on_close": "ask" } }))).await;
+        c.engine.tick().await;
+        let obs = c.fake.add("obs64.exe", Some(r"C:\OBS\obs64.exe"));
+        c.engine.tick().await;
+        c.engine.idle().await;
+        c.fake.exit(obs);
+        c.engine.tick().await;
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        assert_eq!(s["close_prompt"]["ids"], json!(["tool"]), "{s}");
+        c.refused(M::POST, "/api/close/answer", json!({ "close": "yes" }), 400, "close: invalid_type").await;
+        let (status, s) = c.json(M::POST, "/api/close/answer", Some(json!({ "close": false }))).await;
+        assert_eq!(status, 200);
+        assert_eq!((s["close_prompt"].clone(), s["engine"]["apps"][0]["state"].as_str()), (Value::Null, Some("running")));
+        assert_eq!(c.json(M::POST, "/api/close/answer", Some(json!({ "close": false }))).await.0, 409);
+        // Closing one program by hand answers with the state; nothing else runs meanwhile.
+        let (status, s) = c.json(M::POST, "/api/apps/tool/close", None).await;
+        assert_eq!((status, s["engine"]["apps"][0]["state"].as_str()), (200, Some("closing")));
+        for p in ["/api/apps/tool/restart", "/api/apps/tool/close", "/api/start/programs"] {
+            let (status, body) = c.json(M::POST, p, None).await;
+            assert_eq!((status, body["error"].as_str()), (409, Some("programs are being closed")), "{p}");
+        }
+        c.engine.idle().await;
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        assert_eq!(s["engine"]["apps"][0]["state"], "stopped");
+        assert_eq!(c.fake.kills(), Vec::<u32>::new());
+        // Restart: closed, then started again.
+        c.ok(M::POST, "/api/apps/tool/start", None).await;
+        c.engine.idle().await;
+        let (status, _) = c.json(M::POST, "/api/apps/tool/restart", None).await;
+        assert_eq!(status, 200);
+        c.engine.idle().await;
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        assert_eq!(s["engine"]["apps"][0]["state"], "running");
+        assert_eq!(c.fake.count(r"C:\T\tool.exe"), 3);
     }
 }

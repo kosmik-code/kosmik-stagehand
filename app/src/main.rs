@@ -14,6 +14,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, RunEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 #[derive(Clone, Copy)]
@@ -26,6 +27,8 @@ struct Text {
     updating: &'static str,
     busy: &'static str,
     failed: &'static str,
+    /// OBS closed with "ask me".
+    close_ask: &'static str,
 }
 
 fn spanish() -> bool {
@@ -44,6 +47,7 @@ fn text() -> Text {
             updating: "Actualizando…",
             busy: "Kosmik Stagehand no pudo arrancar: el puerto {port} está en uso.\n\n¿Ya está abierto Kosmik Stagehand? Fijate en la bandeja del sistema.",
             failed: "Kosmik Stagehand no pudo arrancar:\n\n{error}",
+            close_ask: "OBS se cerró: ¿cerrar los programas que abrió Stagehand? Abrí la página para elegir.",
         }
     } else {
         Text {
@@ -55,6 +59,7 @@ fn text() -> Text {
             updating: "Updating…",
             busy: "Kosmik Stagehand couldn't start: port {port} is in use.\n\nIs Kosmik Stagehand already running? Check the system tray.",
             failed: "Kosmik Stagehand couldn't start:\n\n{error}",
+            close_ask: "OBS closed: close the programs Stagehand opened? Open the page to choose.",
         }
     }
 }
@@ -178,6 +183,7 @@ fn main() {
         // The entry is named after productName; the uninstall hook (windows/hooks.nsh) removes it.
         .plugin(tauri_plugin_autostart::Builder::new().arg("--autostart").build())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let started: App = match tauri::async_runtime::block_on(start(opts)) {
@@ -189,6 +195,14 @@ fn main() {
                 }
             };
             app.manage(started.url.clone());
+            // OBS closed with "ask me": a tray notification next to the page's question. Best effort;
+            // the answer is given on the page (clicking the notification does nothing).
+            let handle = app.handle().clone();
+            started.engine.set_notifier(Arc::new(move || {
+                if let Err(e) = handle.notification().builder().title("Kosmik Stagehand").body(t.close_ask).show() {
+                    log::line(format!("the close question notification could not be shown: {e}"));
+                }
+            }));
 
             let launcher = app.autolaunch();
             // First run: start with Windows, so Stagehand is waiting whenever OBS opens. Already on:

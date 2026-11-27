@@ -268,22 +268,38 @@ function rebuild(box, ...kids) {
 
 let boardSig = "";
 const RUN_TONE = { running: "ok", skipped: "ok", starting: "warn", closing: "warn", failed: "bad" };
+// A close that didn't end the program (or had to force it) is worth a look.
+const MSG_TONE = { still_open: "warn", no_window: "warn", killed: "warn" };
+const CLOSING_ERR = "programs are being closed";
 
 function renderBoard(force = false) {
   const cfg = S?.config;
   const eng = S?.engine;
   if (!cfg || !eng) return;
-  const sig = JSON.stringify([eng, cfg.apps.map((a) => a.name), cfg.active_profile, getLanguage()]);
+  const prompt = S.close_prompt;
+  const sig = JSON.stringify([eng, prompt, cfg.apps.map((a) => a.name), cfg.active_profile, getLanguage()]);
   if (sig === boardSig && !force) return;
   boardSig = sig;
-  const busy = eng.chain.running;
+  const closing = eng.apps.some((r) => r.state === "closing");
+  const busy = eng.chain.running || closing;
   const name = (id) => cfg.apps.find((a) => a.id === id)?.name ?? id;
   const step = eng.chain.step;
-  const note = !busy ? t("status.hint", { profile: activeProfile(cfg).name })
+  const note = closing ? t("status.closing")
+    : !busy ? t("status.hint", { profile: activeProfile(cfg).name })
     : step === "obs" ? t("status.waitObs")
     : step ? t("status.starting", { name: name(step) }) : t("status.busy");
   const why = eng.chain.message;
+  const msgTone = (r) => (r.state === "failed" ? " tone-bad" : MSG_TONE[r.message] ? ` tone-${MSG_TONE[r.message]}` : "");
   rebuild($("#board"),
+    prompt?.ids?.length
+      ? h("div", { class: "close-prompt", role: "alert" },
+          h("strong", { text: t("close.title") }),
+          h("p", { class: "msg", text: t("close.body") }),
+          h("ul", {}, ...prompt.ids.map((id) => h("li", { text: name(id) }))),
+          h("div", { class: "actions" },
+            h("button", { type: "button", class: "primary", "data-key": "close-yes", text: t("close.yes"), onclick: () => answerClose(true) }),
+            h("button", { type: "button", "data-key": "close-no", text: t("close.no"), onclick: () => answerClose(false) })))
+      : null,
     h("div", { class: "actions" },
       h("button", { type: "button", class: "primary", "data-key": "start-all", disabled: busy, text: t("status.startAll"), onclick: () => start("/api/start/everything") }),
       h("button", { type: "button", "data-key": "start-programs", disabled: busy, text: t("status.startPrograms"), onclick: () => start("/api/start/programs") })),
@@ -294,7 +310,7 @@ function renderBoard(force = false) {
           h("li", { class: "run-row" },
             h("strong", { text: name(r.id) }),
             h("span", { class: `badge${RUN_TONE[r.state] ? ` tone-${RUN_TONE[r.state]}` : ""}`, text: t(`run.${r.state}`) }),
-            r.message ? h("span", { class: `hint${r.state === "failed" ? " tone-bad" : ""}`, text: t(`run.msg.${r.message}`) }) : null)))
+            r.message ? h("span", { class: `hint${msgTone(r)}`, text: has(`run.msg.${r.message}`) ? t(`run.msg.${r.message}`) : r.message }) : null)))
       : h("p", { class: "empty", text: t("programs.empty") }));
 }
 
@@ -303,7 +319,19 @@ async function start(path) {
     await api(path, "POST", {});
     toast(t("status.started"));
   } catch (e) {
-    toast(e.status === 409 ? t("status.busyErr") : errorText(e), "bad");
+    toast(e.status === 409 ? t(e.data?.error === CLOSING_ERR ? "status.closingErr" : "status.busyErr") : errorText(e), "bad");
+  }
+}
+
+/** The answer to "OBS closed: close the programs Stagehand opened?". */
+async function answerClose(close) {
+  try {
+    await api("/api/close/answer", "POST", { close });
+    toast(t(close ? "close.closing" : "close.kept"));
+  } catch (e) {
+    const busy = e.data?.error === CLOSING_ERR ? "status.closingErr" : "status.busyErr";
+    toast(e.status === 409 ? t(e.data?.error === "no close question is open" ? "close.gone" : busy) : errorText(e), "bad");
+    if (S) apply(S, true);
   }
 }
 

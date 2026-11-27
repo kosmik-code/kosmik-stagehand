@@ -1,11 +1,16 @@
 //! The launch engine: watches the process list for OBS and starts the active profile's programs one
 //! after another. Each one waits for its condition; one retry at most; never a second copy; never elevated.
+//!
+//! When OBS closes, the programs Stagehand itself started in that OBS session are left, closed or asked
+//! about (per program, else the general setting), last started first. A close is always the polite
+//! one (WM_CLOSE, as the window's X); a force-kill happens only for a program with kill_if_stuck, only
+//! for its own tracked pid, after its close timeout. Quitting Stagehand closes nothing.
 
 use crate::config::{App, Config};
 use crate::log::line as log;
 use crate::procs::{Os, Proc, SpawnError, folder_of};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
@@ -13,6 +18,8 @@ use tokio::time::{Instant, sleep};
 pub const OBS_EXES: [&str; 3] = ["obs64.exe", "obs32.exe", "obs.exe"];
 /// How long Start everything waits for OBS to show up.
 const OBS_WAIT: Duration = Duration::from_secs(60);
+/// Crash restarts per program per OBS session.
+const MAX_RESTARTS: u32 = 3;
 
 #[derive(Debug, PartialEq)]
 pub enum StartError {
@@ -21,7 +28,16 @@ pub enum StartError {
     NotFound,
     /// "<where>: <code>", like the config checks.
     Invalid(String),
+    /// Programs are being closed.
+    Closing,
+    /// Close / restart: the program has no running process Stagehand knows of.
+    NotRunning,
+    /// An answer with no close question open.
+    NoPrompt,
 }
+
+/// Shows the "close the programs?" tray notification (best effort; set by the tray app).
+pub type Notifier = Arc<dyn Fn() + Send + Sync>;
 
 /// Same program: the full path when Windows lets us read it, else the exe name.
 pub fn is_program(p: &Proc, path: &str) -> bool {
@@ -33,7 +49,7 @@ pub fn is_program(p: &Proc, path: &str) -> bool {
     }
 }
 
-/// One program's run state: "stopped" | "starting" | "running" | "failed" | "skipped" ("closing" is T4).
+/// One program's run state: "stopped" | "starting" | "running" | "failed" | "skipped" | "closing".
 struct Run {
     state: &'static str,
     pid: Option<u32>,
@@ -61,15 +77,60 @@ struct Inner {
     seq: u64,
     /// The ticket of the process list `obs` comes from.
     obs_seq: u64,
+    /// The start slot is held by a close (Close, Restart, or OBS closing), not a start.
+    closing: bool,
+    /// Goes up each time OBS opens: a new OBS session.
+    session: u64,
+    /// Programs Stagehand itself started in this OBS session (adopted ones never are): the only ones
+    /// OBS closing may close, and the only ones restarted after a crash.
+    launched: HashSet<String>,
+    /// Programs Stagehand asked to close: their exit is no crash. Until they are started again.
+    asked: HashSet<String>,
+    /// Crash restarts in this OBS session, per program.
+    restarts: HashMap<String, u32>,
+    /// "Ask me": what would be closed, until it is answered or OBS opens again.
+    prompt: Option<Prompt>,
+}
+
+struct Prompt {
+    /// In closing order.
+    ids: Vec<String>,
+    since_ms: u64,
 }
 
 impl Inner {
     /// Takes the start slot (also when a queued run takes it over).
     fn take_slot(&mut self, step: Option<&str>, obs_wait: bool) {
         self.busy = true;
+        self.closing = false;
         self.step = step.map(String::from);
         self.message = None;
         self.obs_wait = obs_wait;
+    }
+
+    /// Takes the slot for closing programs (`chain.message` is a start's and stays).
+    fn take_close_slot(&mut self) {
+        self.busy = true;
+        self.closing = true;
+        self.step = None;
+    }
+
+    /// Why the slot can't be had right now.
+    fn busy_err(&self) -> Option<StartError> {
+        self.busy.then(|| if self.closing { StartError::Closing } else { StartError::Busy })
+    }
+
+    /// The live pid Stagehand knows for a program it could close (running, adopted, or failed but alive).
+    fn tracked(&self, id: &str) -> Option<u32> {
+        self.runs.get(id).filter(|r| matches!(r.state, "running" | "skipped" | "failed")).and_then(|r| r.pid)
+    }
+
+    /// Marks a program closing, and its coming exit as asked for. Its tracked pid, if it has one.
+    fn mark_closing(&mut self, id: &str) -> Option<u32> {
+        let pid = self.tracked(id)?;
+        self.asked.insert(id.to_string());
+        put(self, id, "closing", Some(pid), None);
+        Some(pid)
     }
 
     /// What a process list taken with `ticket` says about OBS, unless a newer one already said it.
@@ -79,7 +140,18 @@ impl Inner {
             return None;
         }
         self.obs_seq = ticket;
-        Some(self.obs.replace(open))
+        let was = self.obs.replace(open);
+        if open && was != Some(true) {
+            // A new OBS session: nothing started before it is Stagehand's to close or restart.
+            self.session += 1;
+            self.launched.clear();
+            self.asked.clear();
+            self.restarts.clear();
+            if self.prompt.take().is_some() {
+                log("OBS opened again before the close question was answered: nothing was closed");
+            }
+        }
+        Some(was)
     }
 }
 
@@ -93,6 +165,10 @@ fn put(i: &mut Inner, id: &str, state: &'static str, pid: Option<u32>, message: 
     i.seq += 1;
     let seq = i.seq;
     i.runs.insert(id.to_string(), Run { state, pid, since_ms: now_ms(), message, seq });
+    if pid.is_none() {
+        // Nothing of it runs anymore: if it shows up again, Stagehand didn't start that one.
+        i.launched.remove(id);
+    }
 }
 
 fn is_obs(p: &Proc) -> bool {
@@ -103,6 +179,7 @@ fn is_obs(p: &Proc) -> bool {
 fn refusal(e: &StartError) -> &'static str {
     match e {
         StartError::Busy => "busy",
+        StartError::Closing => "closing",
         StartError::Invalid(s) if s.ends_with(": required") => "obs_path_required",
         StartError::Invalid(s) if s.ends_with(": not_found") => "obs_not_found",
         StartError::Invalid(s) if s.ends_with(": needs_admin") => "obs_needs_admin",
@@ -116,12 +193,18 @@ pub struct Engine {
     every: Duration,
     rt: tokio::runtime::Handle,
     inner: Mutex<Inner>,
+    notifier: Mutex<Option<Notifier>>,
 }
 
 impl Engine {
     /// `every`: how often the process list is read (1 s in the app). Call on the Tokio runtime.
     pub fn new(os: Arc<dyn Os>, config: Arc<Config>, every: Duration) -> Arc<Engine> {
-        Arc::new(Engine { os, config, every, rt: tokio::runtime::Handle::current(), inner: Mutex::new(Inner::default()) })
+        Arc::new(Engine { os, config, every, rt: tokio::runtime::Handle::current(), inner: Mutex::new(Inner::default()), notifier: Mutex::new(None) })
+    }
+
+    /// What shows the "close the programs?" tray notification when OBS closes with "ask me".
+    pub fn set_notifier(&self, f: Notifier) {
+        *self.notifier.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -151,6 +234,9 @@ impl Engine {
     /// port / URL waits) its condition no longer holds: a launcher may hand off to another process.
     /// The look never undoes a change made after it was taken (a start marking a program running, or
     /// Start everything seeing OBS open).
+    /// A program Stagehand started with restart_on_crash that exits by itself while OBS stays open is
+    /// started again, 3 times per OBS session at most (then failed "crash_limit"). Stagehand can't tell a
+    /// crash from the user closing it by hand: both count, which is why it is opt-in.
     pub async fn tick(self: &Arc<Self>) {
         let ticket = self.ticket();
         let procs = self.os.processes();
@@ -183,6 +269,7 @@ impl Engine {
             answering.push((id, holds));
         }
         let obs = procs.iter().any(is_obs);
+        let mut crashed = Vec::new();
         let was = {
             let mut i = self.lock();
             for (id, holds) in answering {
@@ -191,19 +278,269 @@ impl Engine {
                     Some(r) if r.seq >= ticket => {}
                     // Its port or page still answers: still running, with no live pid to show.
                     Some(r) if holds => r.pid = None,
-                    Some(_) => put(&mut i, &id, "stopped", None, None),
+                    Some(_) => {
+                        // OBS open in this look and the one before: it exited while OBS was running.
+                        let restart = obs && i.obs == Some(true) && i.launched.contains(&id) && !i.asked.contains(&id);
+                        match apps.iter().find(|a| a.id == id && a.restart_on_crash).filter(|_| restart) {
+                            Some(a) => {
+                                let n = i.restarts.entry(id.clone()).or_insert(0);
+                                if *n >= MAX_RESTARTS {
+                                    log(format!("{id}: exited again while OBS is open; it was restarted {MAX_RESTARTS} times in this OBS session already, so it stays closed"));
+                                    put(&mut i, &id, "failed", None, Some("crash_limit"));
+                                } else {
+                                    *n += 1;
+                                    log(format!("{id}: exited while OBS is open; restarting it ({n} of {MAX_RESTARTS} in this OBS session)"));
+                                    put(&mut i, &id, "stopped", None, None);
+                                    crashed.push(a.clone());
+                                }
+                            }
+                            None => put(&mut i, &id, "stopped", None, None),
+                        }
+                    }
                     None => {}
                 }
             }
             i.record_obs(ticket, obs)
         };
+        for app in crashed {
+            self.crash_restart(app);
+        }
         // None: a newer look already said whether OBS runs.
         match (was, obs) {
             (Some(None), true) => log("OBS is already open: nothing is started until it opens again, or Start is used"),
             (Some(Some(false)), true) => self.obs_opened(),
-            (Some(Some(true)), false) => log("OBS closed"),
+            (Some(Some(true)), false) => self.obs_closed(),
             _ => {}
         }
+    }
+
+    /// Takes the slot if it is free and `wanted` still holds (for a close when `closing`, else a start
+    /// of `step`). None: not wanted anymore; Some(false): busy.
+    fn try_take(&self, closing: bool, step: Option<&str>, wanted: &(dyn Fn(&Inner) -> bool + Sync)) -> Option<bool> {
+        let mut i = self.lock();
+        if !wanted(&i) {
+            return None;
+        }
+        if i.busy {
+            return Some(false);
+        }
+        if closing { i.take_close_slot() } else { i.take_slot(step, false) }
+        Some(true)
+    }
+
+    /// `try_take` until it gets the slot (true) or it isn't wanted anymore (false).
+    async fn take_when_free(&self, closing: bool, step: Option<&str>, wanted: &(dyn Fn(&Inner) -> bool + Sync)) -> bool {
+        loop {
+            match self.try_take(closing, step, wanted) {
+                Some(true) => return true,
+                None => return false,
+                Some(false) => sleep(self.every).await,
+            }
+        }
+    }
+
+    /// Starts a crashed program again with the usual rules, once the slot is free, as long as OBS is
+    /// still open (same session) and nothing started it meanwhile.
+    fn crash_restart(self: &Arc<Self>, app: App) {
+        let session = self.lock().session;
+        let id = app.id.clone();
+        let wanted = move |i: &Inner| i.session == session && i.obs == Some(true) && i.runs.get(&id).is_some_and(|r| r.state == "stopped");
+        let taken = self.try_take(false, Some(&app.id), &wanted);
+        let e = self.clone();
+        self.rt.spawn(async move {
+            let go = match taken {
+                Some(true) => true,
+                Some(false) => e.take_when_free(false, Some(&app.id), &wanted).await,
+                None => false,
+            };
+            if !go {
+                return log(format!("{}: not restarted after all (OBS closed, or it was started meanwhile)", app.id));
+            }
+            e.launch(&app).await;
+            e.end();
+        });
+    }
+
+    /// The watcher saw OBS close: per program Stagehand started in this session, leave it, close it, or
+    /// ask (the general setting unless the program has its own), last started first.
+    fn obs_closed(self: &Arc<Self>) {
+        let c = self.config.get();
+        let (close, ask, session) = {
+            let i = self.lock();
+            let (mut close, mut ask) = (Vec::new(), Vec::new());
+            for a in c.apps.iter().rev().filter(|a| i.launched.contains(&a.id) && i.tracked(&a.id).is_some()) {
+                match if a.on_obs_close == "default" { c.obs.on_close.as_str() } else { a.on_obs_close.as_str() } {
+                    "close" => close.push(a.id.clone()),
+                    "ask" => ask.push(a.id.clone()),
+                    _ => {}
+                }
+            }
+            (close, ask, i.session)
+        };
+        log(match (close.is_empty(), ask.is_empty()) {
+            (true, true) => "OBS closed".to_string(),
+            _ => format!("OBS closed: closing [{}], asking about [{}]", close.join(", "), ask.join(", ")),
+        });
+        if !ask.is_empty() {
+            self.lock().prompt = Some(Prompt { ids: ask, since_ms: now_ms() });
+            let notify = self.notifier.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(notify) = notify {
+                notify();
+            }
+        }
+        if !close.is_empty() {
+            let taken = self.try_take(true, None, &|_| true) == Some(true);
+            self.close_in_turn(close, session, taken);
+        }
+    }
+
+    /// Closes these programs one after another in the background, in the slot (`taken`: already held),
+    /// and stops early when OBS opens again.
+    fn close_in_turn(self: &Arc<Self>, ids: Vec<String>, session: u64, taken: bool) {
+        let e = self.clone();
+        self.rt.spawn(async move {
+            let same = move |i: &Inner| i.session == session;
+            if !taken && !e.take_when_free(true, None, &same).await {
+                return log("OBS opened again before the programs could be closed: none were closed");
+            }
+            for id in ids {
+                // Removed from the list meanwhile: not Stagehand's to close anymore.
+                let Ok(app) = e.app(&id) else { continue };
+                let pid = {
+                    let mut i = e.lock();
+                    if i.session != session {
+                        log("OBS opened again: the rest are left open");
+                        break;
+                    }
+                    i.mark_closing(&id)
+                };
+                if let Some(pid) = pid {
+                    e.close_pid(&app, pid).await;
+                }
+            }
+            e.end();
+        });
+    }
+
+    /// The polite close of one program already marked closing: WM_CLOSE, then up to its close timeout
+    /// for `pid` to exit. Still open: killed only with kill_if_stuck, else left running ("still_open",
+    /// or "no_window" when it had no window to ask). Returns its new state.
+    async fn close_pid(&self, app: &App, pid: u32) -> &'static str {
+        let id = app.id.as_str();
+        let alive = || self.os.processes().iter().any(|p| p.pid == pid);
+        let windows = if alive() { self.os.close_windows(pid) } else { 0 };
+        log(format!("{id}: asked to close (WM_CLOSE to {windows} windows of pid {pid})"));
+        if windows == 0 && !app.kill_if_stuck && alive() {
+            self.set(id, "running", Some(pid), Some("no_window"));
+            return "running";
+        }
+        let deadline = Instant::now() + Duration::from_secs(app.close_timeout_secs.into());
+        loop {
+            if !alive() {
+                self.set(id, "stopped", None, None);
+                return "stopped";
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            sleep(self.every).await;
+        }
+        let why = if windows == 0 { "no_window" } else { "still_open" };
+        if !app.kill_if_stuck {
+            log(format!("{id}: still open after {} s; left running (force-closing is off for it)", app.close_timeout_secs));
+            self.set(id, "running", Some(pid), Some(why));
+            return "running";
+        }
+        // Only the pid Stagehand tracks for this program, still marked closing by this close.
+        let ours = self.lock().runs.get(id).is_some_and(|r| r.state == "closing" && r.pid == Some(pid));
+        if ours && self.os.kill(pid) {
+            log(format!("{id}: still open after {} s; force-closed pid {pid} (kill_if_stuck is on)", app.close_timeout_secs));
+            self.set(id, "stopped", None, Some("killed"));
+            return "stopped";
+        }
+        log(format!("{id}: still open after {} s and could not be force-closed", app.close_timeout_secs));
+        self.set(id, "running", Some(pid), Some(why));
+        "running"
+    }
+
+    fn app(&self, id: &str) -> Result<App, StartError> {
+        self.config.get().apps.into_iter().find(|a| a.id == id).ok_or(StartError::NotFound)
+    }
+
+    /// Takes the slot to close `id` by hand and marks it closing. Busy, then nothing to close.
+    fn take_for_close(&self, id: &str, why: &str) -> Result<u32, StartError> {
+        let mut i = self.lock();
+        if let Some(e) = i.busy_err() {
+            log(format!("{why}: ignored, {}", if i.closing { "programs are being closed" } else { "a start is running" }));
+            return Err(e);
+        }
+        let Some(pid) = i.mark_closing(id) else { return Err(StartError::NotRunning) };
+        i.take_close_slot();
+        drop(i);
+        log(format!("{why}: closing it"));
+        Ok(pid)
+    }
+
+    /// Closes one program politely, by hand: any program with a live tracked pid, adopted ones too.
+    /// Unknown id 404, busy 409, nothing to close 409 "not_running".
+    pub fn close_app(self: &Arc<Self>, id: &str) -> Result<(), StartError> {
+        let app = self.app(id)?;
+        let pid = self.take_for_close(id, &format!("Close {id}"))?;
+        let e = self.clone();
+        self.rt.spawn(async move {
+            e.close_pid(&app, pid).await;
+            e.end();
+        });
+        Ok(())
+    }
+
+    /// Closes one program politely, then starts it again once it is gone (same rules as Close).
+    pub fn restart_app(self: &Arc<Self>, id: &str) -> Result<(), StartError> {
+        let app = self.app(id)?;
+        let pid = self.take_for_close(id, &format!("Restart {id}"))?;
+        let e = self.clone();
+        self.rt.spawn(async move {
+            if e.close_pid(&app, pid).await == "stopped" {
+                e.lock().take_slot(Some(&app.id), false);
+                log(format!("{}: closed; starting it again", app.id));
+                e.launch(&app).await;
+            } else {
+                log(format!("{}: still open, so it isn't started again", app.id));
+            }
+            e.end();
+        });
+        Ok(())
+    }
+
+    /// The answer to the "close the programs?" question. No question 409, a non-boolean answer 400,
+    /// "close" while the slot is busy 409 (the question stays).
+    pub fn answer_close(self: &Arc<Self>, close: Option<bool>) -> Result<(), StartError> {
+        let mut i = self.lock();
+        if i.prompt.is_none() {
+            return Err(StartError::NoPrompt);
+        }
+        let Some(close) = close else { return Err(StartError::Invalid("close: invalid_type".into())) };
+        if !close {
+            i.prompt = None;
+            drop(i);
+            log("Close question answered: they stay open");
+            return Ok(());
+        }
+        if let Some(e) = i.busy_err() {
+            return Err(e);
+        }
+        let ids = i.prompt.take().map(|p| p.ids).unwrap_or_default();
+        i.take_close_slot();
+        let session = i.session;
+        drop(i);
+        log(format!("Close question answered: closing [{}]", ids.join(", ")));
+        self.close_in_turn(ids, session, true);
+        Ok(())
+    }
+
+    /// `{ids, since_ms}` while the close question is open, else null.
+    pub fn prompt_view(&self) -> Value {
+        self.lock().prompt.as_ref().map_or(Value::Null, |p| json!({ "ids": p.ids, "since_ms": p.since_ms }))
     }
 
     /// The watcher saw OBS open: run the profile now, or once the running start ends.
@@ -227,9 +564,9 @@ impl Engine {
     /// Takes the one start slot.
     fn begin(&self, why: &str, step: Option<&str>, obs_wait: bool) -> Result<(), StartError> {
         let mut i = self.lock();
-        if i.busy {
-            log(format!("{why}: ignored, a start is already running"));
-            return Err(StartError::Busy);
+        if let Some(e) = i.busy_err() {
+            log(format!("{why}: ignored, {}", if i.closing { "programs are being closed" } else { "a start is already running" }));
+            return Err(e);
         }
         log(format!("{why}: starting"));
         i.take_slot(step, obs_wait);
@@ -246,6 +583,7 @@ impl Engine {
             return self.chain(None);
         }
         i.busy = false;
+        i.closing = false;
         i.step = None;
         i.obs_wait = false;
     }
@@ -253,15 +591,18 @@ impl Engine {
     /// Whether OBS runs right now, and whether process `pid` is still alive. Also what the watcher
     /// compares with, so OBS showing up because of Start everything (or before it) is not seen later
     /// as "OBS opened".
-    fn look_obs(&self, pid: Option<u32>) -> (bool, bool) {
+    fn look_obs(self: &Arc<Self>, pid: Option<u32>) -> (bool, bool) {
         let ticket = self.ticket();
         let procs = self.os.processes();
         let open = procs.iter().any(is_obs);
-        self.lock().record_obs(ticket, open);
+        let was = self.lock().record_obs(ticket, open);
+        if was == Some(Some(true)) && !open {
+            self.obs_closed();
+        }
         (open, pid.is_some_and(|pid| procs.iter().any(|p| p.pid == pid)))
     }
 
-    fn obs_now(&self) -> bool {
+    fn obs_now(self: &Arc<Self>) -> bool {
         self.look_obs(None).0
     }
 
@@ -291,10 +632,10 @@ impl Engine {
 
     /// One program, whether or not it is in the active profile. Unknown id, then busy, then invalid.
     pub fn start_app(self: &Arc<Self>, id: &str) -> Result<(), StartError> {
-        let app = self.config.get().apps.into_iter().find(|a| a.id == id).ok_or(StartError::NotFound)?;
-        if self.lock().busy {
-            log(format!("Start {id}: ignored, a start is already running"));
-            return Err(StartError::Busy);
+        let app = self.app(id)?;
+        if let Some(e) = self.lock().busy_err() {
+            log(format!("Start {id}: ignored, a start or close is already running"));
+            return Err(e);
         }
         if app.path.trim().is_empty() {
             return Err(StartError::Invalid(format!("app:{id}.path: required")));
@@ -394,11 +735,23 @@ impl Engine {
         for attempt in 0..2 {
             let retry = (attempt == 1).then_some("retry");
             let pid = match self.find(app) {
-                Some(pid) if attempt == 0 => return self.set(&app.id, "skipped", Some(pid), Some("already_running")),
+                Some(pid) if attempt == 0 => {
+                    let mut i = self.lock();
+                    // Not the copy Stagehand started: someone else's, so never Stagehand's to close.
+                    if i.runs.get(&app.id).and_then(|r| r.pid) != Some(pid) {
+                        i.launched.remove(&app.id);
+                    }
+                    return put(&mut i, &app.id, "skipped", Some(pid), Some("already_running"));
+                }
                 // Still running from the first try: wait for it again, never a second copy.
                 Some(pid) => pid,
                 None => match self.os.spawn(&app.path, &app.cwd, &app.args, app.window == "minimized") {
-                    Ok(pid) => pid,
+                    Ok(pid) => {
+                        let mut i = self.lock();
+                        i.launched.insert(app.id.clone());
+                        i.asked.remove(&app.id);
+                        pid
+                    }
                     // Asking again would only bring the same refusal (or a UAC prompt loop).
                     Err(SpawnError::NeedsAdmin) => return self.set(&app.id, "failed", None, Some("needs_admin")),
                     Err(err) => {
@@ -453,6 +806,7 @@ impl Engine {
     }
 
     /// `{apps: [{id, state, pid, since_ms, message}], chain: {running, step, message}}`, apps in list order.
+    /// A close holding the slot isn't a start: `chain.running` stays false (its program shows "closing").
     pub fn view(&self) -> Value {
         let apps = self.config.get().apps;
         let i = self.lock();
@@ -463,10 +817,10 @@ impl Engine {
                 None => json!({ "id": a.id, "state": "stopped", "pid": null, "since_ms": null, "message": null }),
             })
             .collect();
-        json!({ "apps": apps, "chain": { "running": i.busy, "step": i.step, "message": i.message } })
+        json!({ "apps": apps, "chain": { "running": i.busy && !i.closing, "step": i.step, "message": i.message } })
     }
 
-    /// Waits until no start is running.
+    /// Waits until no start or close is running.
     pub async fn idle(&self) {
         while self.lock().busy {
             sleep(self.every).await;
@@ -869,5 +1223,397 @@ mod tests {
         assert_eq!(chain_message(&t), Value::Null);
         t.e.idle().await;
         assert_eq!(t.os.count(OBS), 3);
+    }
+
+    // ------------------------------------------------------------ T4
+
+    use crate::procs::fake::Close;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn pid_of(t: &T, id: &str) -> u32 {
+        t.run(id)["pid"].as_u64().unwrap_or_else(|| panic!("{id} has no pid")) as u32
+    }
+
+    impl T {
+        /// OBS opens and the watcher runs the profile. OBS's pid.
+        async fn open_obs(&self) -> u32 {
+            let obs = self.os.add("obs64.exe", Some(OBS));
+            self.e.tick().await;
+            self.e.idle().await;
+            obs
+        }
+        /// OBS closes, the watcher sees it, and whatever that sets off ends.
+        async fn close_obs(&self, obs: u32) {
+            self.os.exit(obs);
+            self.e.tick().await;
+            self.e.idle().await;
+        }
+        fn on_obs_close(&self, global: &str) {
+            self.cfg.update(|c| Ok(c.obs.on_close = global.into())).unwrap();
+        }
+        fn alive(&self, pid: u32) -> bool {
+            self.os.processes().iter().any(|p| p.pid == pid)
+        }
+    }
+
+    fn with(id: &str, f: impl FnOnce(&mut App)) -> App {
+        let mut a = app(id, "process", "", 5);
+        f(&mut a);
+        a
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_obs_closing_with_leave_closes_nothing() {
+        let t = setup(vec![app("a", "process", "", 5), app("b", "process", "", 5)]);
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        t.close_obs(obs).await;
+        sleep(Duration::from_secs(30)).await;
+        t.e.tick().await;
+        assert_eq!((t.os.closes(), t.os.kills()), (vec![], vec![]));
+        assert_eq!((t.state("a"), t.state("b")), (("running".into(), Value::Null), ("running".into(), Value::Null)));
+        assert_eq!(t.e.prompt_view(), Value::Null);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_obs_closing_with_close_closes_politely_in_reverse_order_without_kill_or_restart() {
+        let t = setup(vec![app("a", "process", "", 5), app("b", "process", "", 5), with("c", |a| (a.restart_on_crash, a.kill_if_stuck) = (true, true))]);
+        t.on_obs_close("close");
+        t.os.on_close(&path("a"), Close::ExitAfter(Duration::from_secs(2)));
+        t.os.on_close(&path("b"), Close::ExitAfter(Duration::from_secs(1)));
+        t.os.on_close(&path("c"), Close::ExitAfter(Duration::from_secs(3)));
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        let pids = ["a", "b", "c"].map(|id| pid_of(&t, id));
+        let t0 = Instant::now();
+        t.os.exit(obs);
+        t.e.tick().await;
+        // The close runs in the background.
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(t.state("c").0, "closing");
+        assert_eq!(t.state("a").0, "running", "one after another");
+        t.e.idle().await;
+        assert!(Instant::now() - t0 >= Duration::from_secs(6), "{:?}", Instant::now() - t0);
+        assert_eq!(t.os.closes(), [pids[2], pids[1], pids[0]]);
+        assert_eq!(t.os.kills(), Vec::<u32>::new());
+        for id in ["a", "b", "c"] {
+            assert_eq!(t.state(id), ("stopped".into(), Value::Null), "{id}");
+        }
+        sleep(Duration::from_secs(10)).await;
+        t.e.tick().await;
+        t.e.idle().await;
+        assert_eq!(["a", "b", "c"].map(|id| t.os.count(&path(id))), [1, 1, 1], "no restart after a close");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_programs_stagehand_did_not_start_in_this_obs_session_are_never_closed_when_obs_closes() {
+        let t = setup(vec![app("a", "process", "", 5), with("d", |a| a.on_obs_close = "close".into()), with("pre", |a| a.on_obs_close = "close".into())]);
+        t.on_obs_close("close");
+        let d = t.os.add("d.exe", Some(&path("d")));
+        t.e.tick().await;
+        // Started by Stagehand, but before this OBS session.
+        t.e.start_app("pre").unwrap();
+        t.e.idle().await;
+        let obs = t.open_obs().await;
+        assert_eq!(t.state("d"), ("skipped".into(), json!("already_running")));
+        assert_eq!(t.state("pre"), ("skipped".into(), json!("already_running")));
+        let (a, pre) = (pid_of(&t, "a"), pid_of(&t, "pre"));
+        t.close_obs(obs).await;
+        assert_eq!(t.os.closes(), [a], "only a");
+        assert_eq!(t.state("a"), ("stopped".into(), Value::Null));
+        assert!(t.alive(pre));
+        assert!(t.alive(d));
+        assert_eq!(t.state("d").0, "skipped");
+        assert_eq!(t.state("pre").0, "skipped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_ask_opens_a_prompt_and_no_answer_closes_nothing() {
+        let t = setup(vec![app("a", "process", "", 5), app("b", "process", "", 5), app("d", "process", "", 5)]);
+        t.on_obs_close("ask");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        t.e.set_notifier(Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }));
+        t.os.add("d.exe", Some(&path("d")));
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        assert_eq!(t.e.prompt_view(), Value::Null);
+        t.close_obs(obs).await;
+        let p = t.e.prompt_view();
+        assert_eq!(p["ids"], json!(["b", "a"]), "what would close, in closing order; not the adopted d");
+        assert!(p["since_ms"].is_u64(), "{p}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one tray notification");
+        for _ in 0..5 {
+            sleep(Duration::from_secs(30)).await;
+            t.e.tick().await;
+        }
+        assert_eq!(t.os.closes(), Vec::<u32>::new());
+        assert_eq!((t.state("a").0, t.state("b").0), ("running".into(), "running".into()));
+        assert_eq!(t.e.prompt_view()["ids"], json!(["b", "a"]), "still waiting");
+        // OBS opens again: the question is gone, and nothing was closed.
+        t.open_obs().await;
+        assert_eq!(t.e.prompt_view(), Value::Null);
+        assert_eq!(t.e.answer_close(Some(true)), Err(StartError::NoPrompt));
+        assert_eq!(t.e.answer_close(Some(false)), Err(StartError::NoPrompt));
+        assert_eq!((t.os.closes(), t.os.kills()), (vec![], vec![]));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_answering_the_prompt_closes_or_keeps_the_programs() {
+        for close in [false, true] {
+            let t = setup(vec![app("a", "process", "", 5), app("b", "process", "", 5)]);
+            t.on_obs_close("ask");
+            t.e.tick().await;
+            let obs = t.open_obs().await;
+            let (a, b) = (pid_of(&t, "a"), pid_of(&t, "b"));
+            t.close_obs(obs).await;
+            assert_eq!(t.e.answer_close(None), Err(StartError::Invalid("close: invalid_type".into())));
+            assert_eq!(t.e.prompt_view()["ids"], json!(["b", "a"]), "a bad answer keeps the question");
+            t.e.answer_close(Some(close)).unwrap();
+            assert_eq!(t.e.prompt_view(), Value::Null, "{close}");
+            t.e.idle().await;
+            if close {
+                assert_eq!(t.os.closes(), [b, a]);
+                assert_eq!((t.state("a"), t.state("b")), (("stopped".into(), Value::Null), ("stopped".into(), Value::Null)));
+            } else {
+                assert_eq!(t.os.closes(), Vec::<u32>::new());
+                assert_eq!((t.state("a").0, t.state("b").0), ("running".into(), "running".into()));
+            }
+            assert_eq!(t.e.answer_close(Some(true)), Err(StartError::NoPrompt));
+            assert_eq!(t.os.kills(), Vec::<u32>::new());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_a_program_setting_beats_the_general_one_both_ways() {
+        // List order: keep, shut, dflt.
+        let cases: [(&str, &[&str], Value); 3] = [("leave", &["shut"], Value::Null), ("close", &["dflt", "shut"], Value::Null), ("ask", &["shut"], json!(["dflt"]))];
+        for (global, closed, asked) in cases {
+            let t = setup(vec![with("keep", |a| a.on_obs_close = "leave".into()), with("shut", |a| a.on_obs_close = "close".into()), app("dflt", "process", "", 5)]);
+            t.on_obs_close(global);
+            t.e.tick().await;
+            let obs = t.open_obs().await;
+            let want: Vec<u32> = closed.iter().map(|id| pid_of(&t, id)).collect();
+            t.close_obs(obs).await;
+            assert_eq!(t.os.closes(), want, "{global}");
+            assert_eq!(t.e.prompt_view()["ids"], asked, "{global}");
+            assert_eq!(t.state("keep").0, "running", "{global}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_a_program_that_ignores_the_close_is_killed_only_with_kill_if_stuck() {
+        let t = setup(vec![with("k", |a| (a.kill_if_stuck, a.close_timeout_secs) = (true, 5)), with("s", |a| a.close_timeout_secs = 5)]);
+        t.on_obs_close("close");
+        t.os.on_close(&path("k"), Close::Ignore);
+        t.os.on_close(&path("s"), Close::Ignore);
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        let (k, s) = (pid_of(&t, "k"), pid_of(&t, "s"));
+        let t0 = Instant::now();
+        t.close_obs(obs).await;
+        assert!(Instant::now() - t0 >= Duration::from_secs(10), "each waits its 5 s: {:?}", Instant::now() - t0);
+        assert_eq!(t.os.closes(), [s, k]);
+        assert_eq!(t.os.kills(), [k], "never s, which has no kill_if_stuck");
+        assert_eq!(t.state("k"), ("stopped".into(), json!("killed")));
+        assert_eq!(t.run("k")["pid"], Value::Null);
+        assert_eq!(t.state("s"), ("running".into(), json!("still_open")));
+        assert_eq!(t.run("s")["pid"], s);
+        t.e.tick().await;
+        assert_eq!(t.state("s"), ("running".into(), json!("still_open")));
+        assert!(t.alive(s));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_a_program_without_windows_is_left_running_unless_kill_if_stuck() {
+        let t = setup(vec![with("nw", |a| a.close_timeout_secs = 4), with("nk", |a| (a.kill_if_stuck, a.close_timeout_secs) = (true, 4))]);
+        t.on_obs_close("close");
+        t.os.on_close(&path("nw"), Close::NoWindow);
+        t.os.on_close(&path("nk"), Close::NoWindow);
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        let (nw, nk) = (pid_of(&t, "nw"), pid_of(&t, "nk"));
+        let t0 = Instant::now();
+        t.close_obs(obs).await;
+        assert!(Instant::now() - t0 >= Duration::from_secs(4), "nk is killed only after its timeout");
+        assert_eq!(t.os.closes(), [nk, nw]);
+        assert_eq!(t.os.kills(), [nk]);
+        assert_eq!(t.state("nk"), ("stopped".into(), json!("killed")));
+        assert_eq!(t.state("nw"), ("running".into(), json!("no_window")));
+        assert_eq!(t.run("nw")["pid"], nw);
+        assert!(t.alive(nw));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_a_crashed_program_is_restarted_up_to_3_times_per_obs_session_then_crash_limit() {
+        let t = setup(vec![with("r", |a| a.restart_on_crash = true)]);
+        t.e.tick().await;
+        t.open_obs().await;
+        for n in 1..=3 {
+            t.os.exit(pid_of(&t, "r"));
+            t.e.tick().await;
+            t.e.idle().await;
+            assert_eq!(t.state("r"), ("running".into(), Value::Null), "restart {n}");
+            assert_eq!(t.os.count(&path("r")), n + 1);
+        }
+        t.os.exit(pid_of(&t, "r"));
+        t.e.tick().await;
+        t.e.idle().await;
+        assert_eq!(t.state("r"), ("failed".into(), json!("crash_limit")));
+        assert_eq!(t.run("r")["pid"], Value::Null);
+        for _ in 0..5 {
+            sleep(Duration::from_secs(5)).await;
+            t.e.tick().await;
+        }
+        assert_eq!(t.os.count(&path("r")), 4, "not started again");
+        assert_eq!(t.os.kills(), Vec::<u32>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_no_crash_restart_while_obs_is_closed() {
+        let t = setup(vec![with("r", |a| a.restart_on_crash = true)]);
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        t.close_obs(obs).await;
+        t.os.exit(pid_of(&t, "r"));
+        t.e.tick().await;
+        t.e.idle().await;
+        assert_eq!(t.state("r"), ("stopped".into(), Value::Null));
+        assert_eq!(t.os.count(&path("r")), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_no_crash_restart_after_stagehand_closed_it() {
+        let t = setup(vec![with("r", |a| a.restart_on_crash = true), with("q", |a| (a.restart_on_crash, a.close_timeout_secs) = (true, 3))]);
+        t.os.on_close(&path("q"), Close::Ignore);
+        t.e.tick().await;
+        t.open_obs().await;
+        t.e.close_app("r").unwrap();
+        t.e.idle().await;
+        assert_eq!(t.state("r"), ("stopped".into(), Value::Null));
+        // q stays open after the close (say, it asks to save), then the user closes it.
+        t.e.close_app("q").unwrap();
+        t.e.idle().await;
+        assert_eq!(t.state("q"), ("running".into(), json!("still_open")));
+        t.os.exit(pid_of(&t, "q"));
+        t.e.tick().await;
+        t.e.idle().await;
+        assert_eq!(t.state("q"), ("stopped".into(), Value::Null));
+        sleep(Duration::from_secs(5)).await;
+        t.e.tick().await;
+        assert_eq!((t.os.count(&path("r")), t.os.count(&path("q"))), (1, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_no_crash_restart_without_restart_on_crash() {
+        let t = setup(vec![app("a", "process", "", 5), with("r", |a| a.restart_on_crash = true)]);
+        t.e.tick().await;
+        t.open_obs().await;
+        t.os.exit(pid_of(&t, "a"));
+        t.os.exit(pid_of(&t, "r"));
+        t.e.tick().await;
+        t.e.idle().await;
+        assert_eq!(t.state("a"), ("stopped".into(), Value::Null));
+        assert_eq!((t.os.count(&path("a")), t.os.count(&path("r"))), (1, 2), "only r, which has the flag");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_the_crash_count_starts_again_when_obs_opens() {
+        let t = setup(vec![with("r", |a| a.restart_on_crash = true)]);
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        for _ in 0..4 {
+            t.os.exit(pid_of(&t, "r"));
+            t.e.tick().await;
+            t.e.idle().await;
+        }
+        assert_eq!(t.state("r"), ("failed".into(), json!("crash_limit")));
+        t.close_obs(obs).await;
+        t.open_obs().await;
+        assert_eq!(t.os.count(&path("r")), 5, "the profile starts it with OBS");
+        t.os.exit(pid_of(&t, "r"));
+        t.e.tick().await;
+        t.e.idle().await;
+        assert_eq!(t.state("r"), ("running".into(), Value::Null));
+        assert_eq!(t.os.count(&path("r")), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_close_and_restart_one_program_by_hand() {
+        let t = setup(vec![app("a", "process", "", 5), app("d", "process", "", 5), app("slow", "delay", "5", 30)]);
+        t.cfg.update(|c| c.profile_mut("stream").map(|p| p.apps.retain(|x| x != "slow"))).unwrap();
+        let d = t.os.add("d.exe", Some(&path("d")));
+        t.e.tick().await;
+        t.open_obs().await;
+        assert_eq!(t.e.close_app("nope"), Err(StartError::NotFound));
+        assert_eq!(t.e.restart_app("nope"), Err(StartError::NotFound));
+        assert_eq!(t.e.close_app("slow"), Err(StartError::NotRunning));
+        assert_eq!(t.e.restart_app("slow"), Err(StartError::NotRunning));
+        // An adopted program closes too when asked by hand.
+        t.e.close_app("d").unwrap();
+        assert_eq!(t.state("d").0, "closing");
+        t.e.idle().await;
+        assert_eq!(t.state("d"), ("stopped".into(), Value::Null));
+        assert_eq!(t.os.closes(), [d]);
+        assert_eq!(t.e.close_app("d"), Err(StartError::NotRunning));
+        assert_eq!(t.e.restart_app("d"), Err(StartError::NotRunning));
+        // Restart: closed, then started again.
+        let a1 = pid_of(&t, "a");
+        t.e.restart_app("a").unwrap();
+        t.e.idle().await;
+        assert_eq!(t.os.closes(), [d, a1]);
+        assert!(!t.alive(a1));
+        assert_eq!(t.os.count(&path("a")), 2);
+        assert_eq!(t.state("a"), ("running".into(), Value::Null));
+        assert_ne!(pid_of(&t, "a"), a1);
+        // Not while a start runs.
+        t.e.start_app("slow").unwrap();
+        assert_eq!(t.e.close_app("a"), Err(StartError::Busy));
+        assert_eq!(t.e.restart_app("a"), Err(StartError::Busy));
+        t.e.idle().await;
+        // Not while a close runs, and no start either.
+        t.os.on_close(&path("a"), Close::ExitAfter(Duration::from_secs(4)));
+        t.e.close_app("a").unwrap();
+        assert_eq!(t.e.close_app("slow"), Err(StartError::Closing));
+        assert_eq!(t.e.restart_app("slow"), Err(StartError::Closing));
+        assert_eq!(t.e.start_app("d"), Err(StartError::Closing));
+        assert_eq!(t.e.start_programs(), Err(StartError::Closing));
+        assert_eq!(t.e.view()["chain"]["running"], false, "a close is not a start");
+        t.e.idle().await;
+        assert_eq!(t.state("a"), ("stopped".into(), Value::Null));
+        assert_eq!(t.os.kills(), Vec::<u32>::new());
+        assert_eq!(t.os.count(&path("a")), 2, "no crash restart after a close by hand");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_a_kill_only_ever_targets_the_programs_own_tracked_pid() {
+        let t = setup(vec![with("k", |a| (a.kill_if_stuck, a.close_timeout_secs) = (true, 3)), with("x", |a| (a.kill_if_stuck, a.close_timeout_secs) = (true, 5)), app("pt", "port", "9900", 5)]);
+        t.os.on_close(&path("k"), Close::Ignore);
+        t.os.on_close(&path("x"), Close::ExitAfter(Duration::from_secs(2)));
+        t.os.set_port(9900, true);
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        let (k, x, pt) = (pid_of(&t, "k"), pid_of(&t, "x"), pid_of(&t, "pt"));
+        // Second copies the user opened: never Stagehand's to close or kill.
+        let k2 = t.os.add("k.exe", Some(&path("k")));
+        let x2 = t.os.add("x.exe", Some(&path("x")));
+        t.e.close_app("k").unwrap();
+        t.e.idle().await;
+        assert_eq!(t.state("k"), ("stopped".into(), json!("killed")));
+        // x's own process exits in time while its second copy keeps running: no kill.
+        t.e.close_app("x").unwrap();
+        t.e.idle().await;
+        assert_eq!(t.state("x"), ("stopped".into(), Value::Null));
+        // pt's process handed off: its port answers but there is no pid of its own to close.
+        t.os.exit(pt);
+        t.e.tick().await;
+        assert_eq!((t.state("pt").0.as_str(), t.run("pt")["pid"].clone()), ("running", Value::Null));
+        assert_eq!(t.e.close_app("pt"), Err(StartError::NotRunning));
+        assert_eq!(t.os.closes(), [k, x]);
+        assert_eq!(t.os.kills(), [k]);
+        assert!(t.alive(k2) && t.alive(x2) && t.alive(obs));
     }
 }
