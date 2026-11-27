@@ -1167,4 +1167,28 @@ pub mod tests {
         c.engine.idle().await;
         assert_eq!(c.fake.closes(), [cc, a]);
     }
+
+    #[test]
+    fn same_secret_matches_only_equal_non_empty() {
+        assert!(super::same_secret("abc", "abc"));
+        assert!(!super::same_secret("", ""));
+        assert!(!super::same_secret("abd", "abc"));
+        assert!(!super::same_secret("ab", "abc"));
+        assert!(!super::same_secret("abcd", "abc"));
+    }
+
+    #[tokio::test]
+    async fn hooks_refuse_foreign_and_null_origins_and_send_no_cors() {
+        let c = serve().await;
+        c.ok(M::POST, "/api/apps", Some(program("one"))).await;
+        let p = format!("{}/hook/{}/start-programs", c.url, c.token());
+        for o in ["http://evil.example", "null", "http://localhost:1"] {
+            assert_eq!(c.http.get(&p).header("Origin", o).send().await.unwrap().status(), 403, "{o}");
+        }
+        assert!(c.fake.spawned().is_empty());
+        let r = c.http.get(format!("{}/api/hooks", c.url)).header("Origin", "http://evil.example").send().await.unwrap();
+        assert!(r.headers().get("access-control-allow-origin").is_none());
+        let r = c.http.post(format!("{}/api/hooks/token", c.url)).header("Origin", "http://evil.example").send().await.unwrap();
+        assert_eq!(r.status(), 403);
+    }
 }
