@@ -264,33 +264,80 @@ function rebuild(box, ...kids) {
   if (key) box.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
 }
 
-// ---------------------------------------------------------------- status tab (the full board comes later)
+// ---------------------------------------------------------------- status tab: the board
 
+let starterSig = "";
 let boardSig = "";
 const RUN_TONE = { running: "ok", skipped: "ok", starting: "warn", closing: "warn", failed: "bad" };
 // A close that didn't end the program (or had to force it) is worth a look.
 const MSG_TONE = { still_open: "warn", no_window: "warn", killed: "warn" };
 const CLOSING_ERR = "programs are being closed";
+/** States with a pid Stagehand may close (the server's rule for Close and Restart). */
+const CLOSABLE = new Set(["running", "skipped", "failed"]);
+/** States in which Start would do nothing useful. */
+const NO_START = new Set(["running", "skipped", "starting", "closing"]);
+/** A board button was just pressed and its answer hasn't come yet. */
+let acting = false;
+/** The board's "Other programs" section is open (kept across rebuilds). */
+let othersOpen = false;
+/** data-key of a board control that lost the focus because it got disabled: it gets it back once enabled. */
+let pendingFocus = null;
+/** Each program's last shown state, so changes can be read out. */
+let shownStates = new Map();
+
+document.addEventListener("focusin", (e) => {
+  if (pendingFocus && e.target?.dataset?.key !== pendingFocus) pendingFocus = null;
+});
+
+/** Like rebuild(), and a control that was disabled by a click or the poll gets the focus back once enabled. */
+function rebuildBoard(box, ...kids) {
+  const active = document.activeElement;
+  const key = box.contains(active) ? active.dataset.key : !active || active === document.body ? pendingFocus : null;
+  box.replaceChildren(...kids.filter((k) => k != null && k !== false));
+  const el = key ? box.querySelector(`[data-key="${CSS.escape(key)}"]`) : null;
+  if (!el) return;
+  if (el.disabled) pendingFocus = key;
+  else {
+    el.focus();
+    if (pendingFocus === key) pendingFocus = null;
+  }
+}
+
+/** A start or close is running (the server refuses the buttons meanwhile), or a button's answer is pending. */
+function boardBusy(eng) {
+  return eng.chain.running || eng.apps.some((r) => r.state === "closing");
+}
 
 function renderBoard(force = false) {
   const cfg = S?.config;
   const eng = S?.engine;
   if (!cfg || !eng) return;
+  renderStarter(cfg, eng, force);
+  renderRows(cfg, eng, force);
+  updateSince();
+}
+
+/** Close question, profile switcher, the two start buttons and what the start is doing. */
+function renderStarter(cfg, eng, force) {
   const prompt = S.close_prompt;
-  const sig = JSON.stringify([eng, prompt, cfg.apps.map((a) => a.name), cfg.active_profile, getLanguage()]);
-  if (sig === boardSig && !force) return;
-  boardSig = sig;
-  const closing = eng.apps.some((r) => r.state === "closing");
-  const busy = eng.chain.running || closing;
+  const busy = boardBusy(eng);
+  const locked = busy || acting;
+  const active = activeProfile(cfg);
+  const sig = JSON.stringify([eng.chain, busy, acting, prompt, cfg.apps.map((a) => [a.id, a.name]), cfg.profiles.map((p) => [p.id, p.name]), active.id, getLanguage()]);
+  if (sig === starterSig && !force) return;
+  starterSig = sig;
   const name = (id) => cfg.apps.find((a) => a.id === id)?.name ?? id;
   const step = eng.chain.step;
+  const closing = busy && !eng.chain.running;
   const note = closing ? t("status.closing")
-    : !busy ? t("status.hint", { profile: activeProfile(cfg).name })
+    : !busy ? t("status.hint", { profile: active.name })
     : step === "obs" ? t("status.waitObs")
     : step ? t("status.starting", { name: name(step) }) : t("status.busy");
   const why = eng.chain.message;
-  const msgTone = (r) => (r.state === "failed" ? " tone-bad" : MSG_TONE[r.message] ? ` tone-${MSG_TONE[r.message]}` : "");
-  rebuild($("#board"),
+  const sel = select(cfg.profiles.map((p) => [p.id, p.name]), active.id, switchProfile);
+  sel.id = "board-profile";
+  sel.dataset.key = "board-profile";
+  rebuildBoard($("#starter"),
     prompt?.ids?.length
       ? h("div", { class: "close-prompt", role: "alert" },
           h("strong", { text: t("close.title") }),
@@ -300,27 +347,158 @@ function renderBoard(force = false) {
             h("button", { type: "button", class: "primary", "data-key": "close-yes", text: t("close.yes"), onclick: () => answerClose(true) }),
             h("button", { type: "button", "data-key": "close-no", text: t("close.no"), onclick: () => answerClose(false) })))
       : null,
+    cfg.profiles.length > 1
+      ? h("div", { class: "field" }, h("label", { for: "board-profile", text: t("profiles.active") }), sel)
+      : null,
     h("div", { class: "actions" },
-      h("button", { type: "button", class: "primary", "data-key": "start-all", disabled: busy, text: t("status.startAll"), onclick: () => start("/api/start/everything") }),
-      h("button", { type: "button", "data-key": "start-programs", disabled: busy, text: t("status.startPrograms"), onclick: () => start("/api/start/programs") })),
+      h("button", { type: "button", class: "primary", "data-key": "start-all", disabled: locked, text: t("status.startAll"), onclick: () => start("/api/start/everything", "start-all") }),
+      h("button", { type: "button", "data-key": "start-programs", disabled: locked, text: t("status.startPrograms"), onclick: () => start("/api/start/programs", "start-programs") })),
     h("p", { class: "hint", role: "status", text: note }),
-    why ? h("p", { class: "msg tone-bad chain-msg", role: "alert", text: has(`chain.msg.${why}`) ? t(`chain.msg.${why}`) : why }) : null,
-    eng.apps.length
-      ? h("ul", { class: "run-list" }, ...eng.apps.map((r) =>
-          h("li", { class: "run-row" },
-            h("strong", { text: name(r.id) }),
-            h("span", { class: `badge${RUN_TONE[r.state] ? ` tone-${RUN_TONE[r.state]}` : ""}`, text: t(`run.${r.state}`) }),
-            r.message ? h("span", { class: `hint${msgTone(r)}`, text: has(`run.msg.${r.message}`) ? t(`run.msg.${r.message}`) : r.message }) : null)))
-      : h("p", { class: "empty", text: t("programs.empty") }));
+    why ? h("p", { class: "msg tone-bad chain-msg", role: "alert", text: has(`chain.msg.${why}`) ? t(`chain.msg.${why}`) : why }) : null);
 }
 
-async function start(path) {
+async function switchProfile(id) {
   try {
-    await api(path, "POST", {});
-    toast(t("status.started"));
+    await api("/api/profiles/active", "POST", { id });
+    toast(t("profiles.switched", { name: activeProfile(S.config).name }));
   } catch (e) {
-    toast(e.status === 409 ? t(e.data?.error === CLOSING_ERR ? "status.closingErr" : "status.busyErr") : errorText(e), "bad");
+    fail(e);
   }
+}
+
+/** The active profile's programs in start order; the rest (not in it, or switched off) apart. */
+function boardLists(cfg, eng) {
+  const active = activeProfile(cfg);
+  const runs = new Map(eng.apps.map((r) => [r.id, r]));
+  const rows = cfg.apps.map((app) => ({
+    app,
+    run: runs.get(app.id) ?? { id: app.id, state: "stopped", pid: null, since_ms: null, message: null },
+    inProfile: active.apps.includes(app.id),
+  }));
+  return { active, main: rows.filter((r) => r.inProfile && r.app.enabled), others: rows.filter((r) => !(r.inProfile && r.app.enabled)) };
+}
+
+function renderRows(cfg, eng, force) {
+  const busy = boardBusy(eng);
+  const locked = busy || acting;
+  const { active, main, others } = boardLists(cfg, eng);
+  const rowSig = (r) => [r.app.id, r.app.name, r.app.enabled, r.app.open_url, r.inProfile, r.run.state, r.run.pid != null, r.run.since_ms, r.run.message];
+  const sig = JSON.stringify([main.map(rowSig), others.map(rowSig), locked, active.name, cfg.apps.length, getLanguage()]);
+  if (sig === boardSig && !force) return;
+  boardSig = sig;
+  announce([...main, ...others]);
+  const row = (r) => boardRow(r, locked, active.name);
+  rebuildBoard($("#board"),
+    main.length
+      ? h("ol", { class: "board-list" }, ...main.map(row))
+      : h("div", { class: "board-empty" },
+          h("p", { class: "empty", text: cfg.apps.length ? t("board.emptyProfile", { profile: active.name }) : t("board.emptyAll") }),
+          h("button", { type: "button", "data-key": "go-programs", text: t("board.goPrograms"), onclick: () => (location.hash = "#programs") })),
+    others.length
+      ? h("details", { class: "board-others", open: othersOpen, ontoggle: (e) => (othersOpen = e.currentTarget.open) },
+          h("summary", { "data-key": "others", text: t("board.others", { count: others.length }) }),
+          h("p", { class: "hint", text: t("board.othersHint", { profile: active.name }) }),
+          h("ul", { class: "board-list" }, ...others.map(row)))
+      : null);
+}
+
+function boardRow({ app: a, run: r, inProfile }, locked, profile) {
+  const id = a.id;
+  const closable = r.pid != null && CLOSABLE.has(r.state);
+  const tone = RUN_TONE[r.state];
+  const msg = r.message ? (has(`run.msg.${r.message}`) ? t(`run.msg.${r.message}`) : r.message) : null;
+  const msgTone = r.state === "failed" ? " tone-bad" : MSG_TONE[r.message] ? ` tone-${MSG_TONE[r.message]}` : "";
+  const tag = !inProfile ? t("board.notInProfile", { profile }) : !a.enabled ? t("programs.off") : null;
+  const button = (kind, enabled) => h("button", {
+    type: "button", class: "small", "data-key": `${kind}:${id}`, disabled: locked || !enabled,
+    text: t(`board.${kind}`), "aria-label": t(`board.${kind}Aria`, { name: a.name }),
+    onclick: () => appAction(a, kind),
+  });
+  const url = /^https?:\/\//i.test(a.open_url ?? "") ? a.open_url : "";
+  return h("li", { class: `board-row is-${r.state}` },
+    h("div", { class: "board-id" },
+      h("strong", { class: "board-name", text: a.name }),
+      tag ? h("span", { class: "badge board-tag", text: tag }) : null),
+    h("div", { class: "board-state" },
+      h("span", { class: `badge${tone ? ` tone-${tone}` : ""}`, role: "status", text: t(`run.${r.state}`) }),
+      r.since_ms
+        ? h("time", { class: "hint board-since", datetime: new Date(r.since_ms).toISOString(), "data-since": String(r.since_ms),
+            title: t("board.sinceTitle", { time: new Date(r.since_ms).toLocaleTimeString(getLanguage()) }), text: sinceText(r.since_ms) })
+        : null),
+    msg ? h("p", { class: `hint board-msg${msgTone}`, text: msg }) : null,
+    h("div", { class: "actions board-actions" },
+      button("start", !NO_START.has(r.state)),
+      button("restart", closable),
+      button("close", closable),
+      url ? h("a", { class: "framed board-open", href: url, target: "_blank", rel: "noopener noreferrer", "data-key": `open:${id}`, text: t("board.open"), "aria-label": t("board.openAria", { name: a.name }) }) : null));
+}
+
+/** "for 5 min": how long it has been in its state. */
+function sinceText(ms) {
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (s < 10) return t("board.since.now");
+  if (s < 60) return t("board.since.sec", { n: s });
+  const m = Math.floor(s / 60);
+  if (m < 60) return t("board.since.min", { n: m });
+  return t("board.since.hour", { h: Math.floor(m / 60), m: m % 60 });
+}
+
+/** On every poll: the relative times move on without rebuilding the rows. */
+function updateSince() {
+  document.querySelectorAll("#board time[data-since]").forEach((el) => {
+    const text = sinceText(Number(el.dataset.since));
+    if (el.textContent !== text) el.textContent = text;
+  });
+}
+
+/** Reads out state changes (the rows are rebuilt, so their own status text isn't announced reliably). */
+function announce(rows) {
+  const said = rows.filter((r) => shownStates.has(r.app.id) && shownStates.get(r.app.id) !== r.run.state).map((r) => `${r.app.name}: ${t(`run.${r.run.state}`)}`);
+  shownStates = new Map(rows.map((r) => [r.app.id, r.run.state]));
+  if (said.length) $("#board-live").textContent = said.join(". ");
+}
+
+/** Runs one board button: everything stays disabled until the answer is in. */
+async function act(key, call, done, name) {
+  pendingFocus = key;
+  acting = true;
+  renderBoard(true);
+  try {
+    await call();
+    toast(done);
+  } catch (e) {
+    toast(actionError(e, name), "bad");
+  } finally {
+    acting = false;
+    if (S) renderBoard(true);
+  }
+}
+
+/** Why the server refused a board button, in words. */
+function actionError(e, name) {
+  const why = e?.data?.error;
+  if (e?.status === 409) {
+    if (why === CLOSING_ERR) return t("status.closingErr");
+    if (why === "a start is already running") return t("status.busyErr");
+    if (why === "not_running") return t("board.notRunning", { name });
+    return why || errorText(e);
+  }
+  const noPath = (e?.data?.errors ?? []).some((x) => {
+    const { field, code } = errorParts(x);
+    return field === "path" && code === "required";
+  });
+  if (e?.status === 400 && noPath && name) return t("board.noPath", { name });
+  return errorText(e);
+}
+
+function start(path, key) {
+  return act(key, () => api(path, "POST", {}), t("status.started"));
+}
+
+const DONE = { start: "status.starting", restart: "board.did.restart", close: "board.did.close" };
+
+function appAction(a, kind) {
+  return act(`${kind}:${a.id}`, () => api(`/api/apps/${enc(a.id)}/${kind}`, "POST", {}), t(DONE[kind], { name: a.name }), a.name);
 }
 
 /** The answer to "OBS closed: close the programs Stagehand opened?". */

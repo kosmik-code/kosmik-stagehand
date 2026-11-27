@@ -43,8 +43,12 @@
   <main id="tab-status" class="layout" data-panel="status">
     <div class="col main">
       <section class="card"><h2 data-i18n="status.title">Your programs</h2><div id="board"><p class="empty" data-i18n="status.empty">Nothing to show yet.</p></div></section>
+      <!-- Read-out of the programs' state changes (the rows are rebuilt, so this one stays put). -->
+      <div id="board-live" class="sr-only" aria-live="polite"></div>
     </div>
-    <aside class="col side"></aside>
+    <aside class="col side">
+      <section class="card"><h2 data-i18n="board.startTitle">Start</h2><div id="starter" class="starter"></div></section>
+    </aside>
   </main>
 
   <!-- ============================================================ Programs tab -->
