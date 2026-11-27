@@ -1,11 +1,15 @@
 //! The Windows side: which processes run, starting a program, and whether a port or web address
-//! answers. `Os` is what the engine talks to: `WinOs` is the real one, `fake::FakeOs` the one tests drive.
+//! answers; for the pre-flight check also where OBS keeps its settings, free disk space, TCP connects
+//! and DNS. `Os` is what the engine talks to: `WinOs` is the real one, `fake::FakeOs` the one tests drive.
 
 use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
 pub type Fut<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+pub type Addrs<'a> = Pin<Box<dyn Future<Output = Vec<SocketAddr>> + Send + 'a>>;
 
 /// A running process: lower-case exe name, and its full path when Windows lets us read it.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +47,14 @@ pub trait Os: Send + Sync {
     fn kill(&self, pid: u32) -> bool;
     fn port_open(&self, port: u16) -> Fut<'_>;
     fn url_ok<'a>(&'a self, url: &'a str) -> Fut<'a>;
+    /// Where OBS keeps its settings (%APPDATA%\obs-studio). Only ever read, never written.
+    fn obs_config_dir(&self) -> Option<PathBuf>;
+    /// Bytes free for this user on the drive with this root ("D:\"); None when it can't be read.
+    fn disk_free(&self, root: &str) -> Option<u64>;
+    /// Whether `addr` takes a TCP connection within `timeout` (closed again at once).
+    fn connect(&self, addr: SocketAddr, timeout: Duration) -> Fut<'_>;
+    /// The addresses `host` resolves to (DNS) within `timeout`; empty when it doesn't.
+    fn resolve<'a>(&'a self, host: &'a str, port: u16, timeout: Duration) -> Addrs<'a>;
 }
 
 /// The program's folder (what an empty working folder means).
@@ -262,6 +274,39 @@ impl Os for WinOs {
     fn url_ok<'a>(&'a self, url: &'a str) -> Fut<'a> {
         Box::pin(async move { tokio::time::timeout(URL_TIMEOUT, check_url(url)).await.unwrap_or(false) })
     }
+
+    fn obs_config_dir(&self) -> Option<PathBuf> {
+        std::env::var_os("APPDATA").filter(|a| !a.is_empty()).map(|a| PathBuf::from(a).join("obs-studio"))
+    }
+
+    fn disk_free(&self, root: &str) -> Option<u64> {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+        let root = wide(root);
+        let (mut free, mut old) = (0u64, 0u32);
+        unsafe {
+            // An empty card reader just fails the call instead of showing an "insert a disk" box.
+            let set = SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old) != 0;
+            let ok = GetDiskFreeSpaceExW(root.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) != 0;
+            if set {
+                SetThreadErrorMode(old, std::ptr::null_mut());
+            }
+            ok.then_some(free)
+        }
+    }
+
+    fn connect(&self, addr: SocketAddr, timeout: Duration) -> Fut<'_> {
+        Box::pin(async move { matches!(tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await, Ok(Ok(_))) })
+    }
+
+    fn resolve<'a>(&'a self, host: &'a str, port: u16, timeout: Duration) -> Addrs<'a> {
+        Box::pin(async move {
+            match tokio::time::timeout(timeout, tokio::net::lookup_host((host, port))).await {
+                Ok(Ok(addrs)) => addrs.collect(),
+                _ => Vec::new(),
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -323,6 +368,11 @@ pub mod fake {
         /// Every close_windows and kill call, in order.
         closes: Vec<u32>,
         kills: Vec<u32>,
+        /// The pre-flight probes: none of them reach the real machine.
+        obs_dir: Option<std::path::PathBuf>,
+        disks: HashMap<String, u64>,
+        dns: HashMap<String, Vec<SocketAddr>>,
+        reachable: HashSet<SocketAddr>,
     }
 
     pub struct FakeOs {
@@ -394,6 +444,23 @@ pub mod fake {
         pub fn kills(&self) -> Vec<u32> {
             self.st().kills.clone()
         }
+        /// The folder that stands for %APPDATA%\obs-studio (none by default).
+        pub fn set_obs_dir(&self, dir: &std::path::Path) {
+            self.st().obs_dir = Some(dir.to_path_buf());
+        }
+        /// Free bytes on the drive with this root ("D:\"); unknown roots can't be read.
+        pub fn set_disk(&self, root: &str, free: u64) {
+            self.st().disks.insert(root.to_string(), free);
+        }
+        /// What `host` resolves to; unknown hosts don't resolve.
+        pub fn set_dns(&self, host: &str, addrs: &[SocketAddr]) {
+            self.st().dns.insert(host.to_string(), addrs.to_vec());
+        }
+        /// Whether `addr` takes a TCP connection.
+        pub fn set_reachable(&self, addr: SocketAddr, ok: bool) {
+            let mut st = self.st();
+            if ok { st.reachable.insert(addr) } else { st.reachable.remove(&addr) };
+        }
     }
 
     impl Os for FakeOs {
@@ -463,6 +530,24 @@ pub mod fake {
         fn url_ok<'a>(&'a self, url: &'a str) -> Fut<'a> {
             let ok = self.st().urls.contains(url);
             Box::pin(async move { ok })
+        }
+
+        fn obs_config_dir(&self) -> Option<std::path::PathBuf> {
+            self.st().obs_dir.clone()
+        }
+
+        fn disk_free(&self, root: &str) -> Option<u64> {
+            self.st().disks.get(root).copied()
+        }
+
+        fn connect(&self, addr: SocketAddr, _timeout: Duration) -> Fut<'_> {
+            let ok = self.st().reachable.contains(&addr);
+            Box::pin(async move { ok })
+        }
+
+        fn resolve<'a>(&'a self, host: &'a str, port: u16, _timeout: Duration) -> Addrs<'a> {
+            let addrs = self.st().dns.get(host).map(|a| a.iter().map(|x| SocketAddr::new(x.ip(), port)).collect()).unwrap_or_default();
+            Box::pin(async move { addrs })
         }
     }
 }
@@ -565,5 +650,23 @@ mod tests {
         drop(closed);
         assert!(!WinOs.port_open(free).await);
         assert!(!WinOs.url_ok(&format!("http://127.0.0.1:{free}/")).await);
+    }
+
+    #[test]
+    fn reads_the_free_space_of_c_and_not_of_a_missing_drive() {
+        let free = WinOs.disk_free(r"C:\").expect("C: can be read");
+        assert!(free > 0, "{free}");
+        let missing = ('D'..='Z').rev().find(|l| !std::path::Path::new(&format!(r"{l}:\")).exists()).expect("a free drive letter");
+        assert_eq!(WinOs.disk_free(&format!(r"{missing}:\")), None);
+    }
+
+    #[tokio::test]
+    async fn connects_to_a_listener_and_not_to_a_closed_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(WinOs.connect(addr, Duration::from_secs(1)).await);
+        drop(listener);
+        assert!(!WinOs.connect(addr, Duration::from_secs(1)).await);
+        assert_eq!(WinOs.resolve("127.0.0.1", 443, Duration::from_secs(1)).await, vec![SocketAddr::from(([127, 0, 0, 1], 443))]);
     }
 }

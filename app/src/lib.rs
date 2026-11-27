@@ -5,6 +5,7 @@ pub mod config;
 pub mod engine;
 pub mod hotkeys;
 pub mod log;
+pub mod preflight;
 pub mod presets;
 pub mod procs;
 pub mod server;

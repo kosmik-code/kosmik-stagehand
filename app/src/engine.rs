@@ -637,8 +637,13 @@ impl Engine {
         self.look_obs(None).0
     }
 
+    /// The Windows side it talks to (the pre-flight check reads the same one).
+    pub fn os(&self) -> Arc<dyn Os> {
+        self.os.clone()
+    }
+
     /// The active profile's switched-on programs, in list order.
-    fn profile_apps(&self) -> Vec<App> {
+    pub fn profile_apps(&self) -> Vec<App> {
         let c = self.config.get();
         let ids = c.profiles.iter().find(|p| p.id == c.active_profile).map(|p| p.apps.clone()).unwrap_or_default();
         c.apps.into_iter().filter(|a| a.enabled && ids.contains(&a.id)).collect()

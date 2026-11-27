@@ -141,6 +141,8 @@ struct AppState {
     hotkeys: Arc<crate::hotkeys::Hotkeys>,
     config: Arc<crate::config::Config>,
     engine: Arc<Engine>,
+    /// The last pre-flight result ({ran_at_ms, items}); null until the first run.
+    preflight: Mutex<Value>,
 }
 
 impl AppState {
@@ -154,6 +156,7 @@ impl AppState {
             "obs": self.engine.obs_view(),
             "engine": self.engine.view(),
             "close_prompt": self.engine.prompt_view(),
+            "preflight": self.preflight.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         })
     }
 
@@ -208,6 +211,12 @@ impl AppState {
             }
             ("POST", ["start", "everything"]) => self.started(self.engine.start_everything()),
             ("POST", ["start", "programs"]) => self.started(self.engine.start_programs()),
+            // Read-only: answers the result itself ({ran_at_ms, items}), also kept as state.preflight.
+            ("POST", ["preflight"]) => {
+                let result = crate::preflight::run(self.engine.os(), cfg.get().preflight, self.engine.profile_apps()).await;
+                *self.preflight.lock().unwrap_or_else(|e| e.into_inner()) = result.clone();
+                Ok(json_reply(200, &result))
+            }
             ("POST", ["apps", id, "move"]) => {
                 let body = read_json(req).await?;
                 let to = body["to"].as_u64().ok_or_else(|| invalid("to: invalid_type".into()))?;
@@ -399,7 +408,7 @@ pub async fn start_server(listener: TcpListener, opts: ServerOptions) -> std::io
     let port = listener.local_addr()?.port();
     let hosts: HashSet<String> = [format!("127.0.0.1:{port}"), format!("localhost:{port}")].into();
     let origins = hosts.iter().map(|h| format!("http://{h}")).collect();
-    let state = Arc::new(AppState { public: opts.public, update: Mutex::new(Value::Null), installer: Mutex::new(None), hosts, origins, hotkeys: opts.hotkeys, config: opts.config, engine: opts.engine });
+    let state = Arc::new(AppState { public: opts.public, update: Mutex::new(Value::Null), installer: Mutex::new(None), hosts, origins, hotkeys: opts.hotkeys, config: opts.config, engine: opts.engine, preflight: Mutex::new(Value::Null) });
     let app = axum::Router::new().fallback(handle).with_state(state.clone());
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
