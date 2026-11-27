@@ -282,11 +282,13 @@ function renderBoard(force = false) {
   const note = !busy ? t("status.hint", { profile: activeProfile(cfg).name })
     : step === "obs" ? t("status.waitObs")
     : step ? t("status.starting", { name: name(step) }) : t("status.busy");
+  const why = eng.chain.message;
   rebuild($("#board"),
     h("div", { class: "actions" },
       h("button", { type: "button", class: "primary", "data-key": "start-all", disabled: busy, text: t("status.startAll"), onclick: () => start("/api/start/everything") }),
       h("button", { type: "button", "data-key": "start-programs", disabled: busy, text: t("status.startPrograms"), onclick: () => start("/api/start/programs") })),
     h("p", { class: "hint", role: "status", text: note }),
+    why ? h("p", { class: "msg tone-bad chain-msg", role: "alert", text: has(`chain.msg.${why}`) ? t(`chain.msg.${why}`) : why }) : null,
     eng.apps.length
       ? h("ul", { class: "run-list" }, ...eng.apps.map((r) =>
           h("li", { class: "run-row" },

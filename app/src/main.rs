@@ -251,10 +251,12 @@ fn main() {
                 })
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "open" => open_page(app),
-                    // OBS first, then the programs; refusals (one already running, no OBS program) are logged.
+                    // OBS first, then the programs. A refusal (one already running, no OBS program, OBS
+                    // couldn't be started) is kept for the page's Status tab, and the page opens to show it.
                     "start-all" => {
-                        if let Err(e) = engine.start_everything() {
+                        if let Err(e) = engine.start_everything_noted() {
                             log::line(format!("Start everything from the tray: {e:?}"));
+                            open_page(app);
                         }
                     }
                     "update" => updates.install(),

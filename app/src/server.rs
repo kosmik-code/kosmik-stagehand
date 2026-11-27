@@ -676,7 +676,7 @@ pub mod tests {
         assert!(c.fake.spawned().is_empty());
         let s = c.json(M::GET, "/api/state", None).await.1;
         assert_eq!(s["obs"], json!({ "running": false }));
-        assert_eq!(s["engine"], json!({ "apps": [], "chain": { "running": false, "step": null } }));
+        assert_eq!(s["engine"], json!({ "apps": [], "chain": { "running": false, "step": null, "message": null } }));
 
         c.ok(M::POST, "/api/apps", Some(json!({ "name": "Slow", "path": r"C:\T\slow.exe", "wait": { "kind": "delay", "value": "5" } }))).await;
         let (status, s) = c.json(M::POST, "/api/start/programs", None).await;

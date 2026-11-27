@@ -242,12 +242,16 @@ pub mod fake {
     /// What one start of a program does.
     #[derive(Clone)]
     pub enum Outcome {
-        /// Starts, and its process shows up after this long.
+        /// Starts: its pid is listed at once (as Windows does), and it is recognised as the program
+        /// (exe name and path) after this long, like a program still loading or a launcher handing off.
         Appear(Duration),
-        /// Starts, but its process never shows up.
+        /// Starts, but its process is gone at once and never shows up.
         Never,
         Fail(SpawnError),
     }
+
+    /// Runs once, right after the next process list is taken and before it is returned.
+    pub type Hook = Box<dyn FnOnce() + Send>;
 
     #[derive(Clone, Debug, PartialEq)]
     pub struct Spawned {
@@ -261,8 +265,9 @@ pub mod fake {
 
     #[derive(Default)]
     struct St {
-        procs: Vec<Proc>,
-        later: Vec<(Instant, Proc)>,
+        /// Each process, and from when it is recognised as its program.
+        procs: Vec<(Instant, Proc)>,
+        after_list: Option<Hook>,
         next_pid: u32,
         script: HashMap<String, VecDeque<Outcome>>,
         spawned: Vec<Spawned>,
@@ -295,8 +300,12 @@ pub mod fake {
             let mut st = self.st();
             st.next_pid += 1;
             let pid = st.next_pid;
-            st.procs.push(Proc { pid, exe: exe.to_string(), path: path.map(String::from) });
+            st.procs.push((Instant::now(), Proc { pid, exe: exe.to_string(), path: path.map(String::from) }));
             pid
+        }
+        /// `f` runs right after the next process list is taken (to put a change between a look and its use).
+        pub fn after_next_list(&self, f: impl FnOnce() + Send + 'static) {
+            self.st().after_list = Some(Box::new(f));
         }
         pub fn set_port(&self, port: u16, open: bool) {
             let mut st = self.st();
@@ -316,12 +325,16 @@ pub mod fake {
 
     impl Os for FakeOs {
         fn processes(&self) -> Vec<Proc> {
-            let mut st = self.st();
             let now = Instant::now();
-            let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut st.later).into_iter().partition(|(at, _)| *at <= now);
-            st.later = wait;
-            st.procs.extend(due.into_iter().map(|(_, p)| p));
-            st.procs.clone()
+            let (list, hook) = {
+                let mut st = self.st();
+                let list = st.procs.iter().map(|(at, p)| if *at <= now { p.clone() } else { Proc { pid: p.pid, exe: String::new(), path: None } }).collect();
+                (list, st.after_list.take())
+            };
+            if let Some(f) = hook {
+                f();
+            }
+            list
         }
 
         fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool) -> Result<u32, SpawnError> {
@@ -335,7 +348,7 @@ pub mod fake {
                 Outcome::Fail(e) => Err(e),
                 Outcome::Never => Ok(pid),
                 Outcome::Appear(d) => {
-                    st.later.push((Instant::now() + d, Proc { pid, exe: exe_of(path), path: Some(path.into()) }));
+                    st.procs.push((Instant::now() + d, Proc { pid, exe: exe_of(path), path: Some(path.into()) }));
                     Ok(pid)
                 }
             }
@@ -348,7 +361,7 @@ pub mod fake {
         fn kill(&self, pid: u32) -> bool {
             let mut st = self.st();
             let before = st.procs.len();
-            st.procs.retain(|p| p.pid != pid);
+            st.procs.retain(|(_, p)| p.pid != pid);
             st.procs.len() < before
         }
 

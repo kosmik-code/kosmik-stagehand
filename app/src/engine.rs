@@ -39,6 +39,8 @@ struct Run {
     pid: Option<u32>,
     since_ms: u64,
     message: Option<&'static str>,
+    /// `Inner::seq` when it was set: a process list taken before this can't undo it.
+    seq: u64,
 }
 
 #[derive(Default)]
@@ -49,6 +51,36 @@ struct Inner {
     /// A start is running, and which step it is at ("obs" or an app id).
     busy: bool,
     step: Option<String>,
+    /// Why the last start ended early, or a tray Start everything was refused; cleared by the next start.
+    message: Option<&'static str>,
+    /// OBS opened while a start was running: the profile runs once that start ends (one at most).
+    pending: bool,
+    /// Start everything is waiting for OBS: OBS opening is its own doing, not a trigger.
+    obs_wait: bool,
+    /// Goes up with every change and every process list taken, so their order is known.
+    seq: u64,
+    /// The ticket of the process list `obs` comes from.
+    obs_seq: u64,
+}
+
+impl Inner {
+    /// Takes the start slot (also when a queued run takes it over).
+    fn take_slot(&mut self, step: Option<&str>, obs_wait: bool) {
+        self.busy = true;
+        self.step = step.map(String::from);
+        self.message = None;
+        self.obs_wait = obs_wait;
+    }
+
+    /// What a process list taken with `ticket` says about OBS, unless a newer one already said it.
+    /// The value before, when it was taken.
+    fn record_obs(&mut self, ticket: u64, open: bool) -> Option<Option<bool>> {
+        if ticket <= self.obs_seq {
+            return None;
+        }
+        self.obs_seq = ticket;
+        Some(self.obs.replace(open))
+    }
 }
 
 fn now_ms() -> u64 {
@@ -58,7 +90,24 @@ fn now_ms() -> u64 {
 fn put(i: &mut Inner, id: &str, state: &'static str, pid: Option<u32>, message: Option<&'static str>) {
     let pid_text = pid.map(|p| format!(" pid {p}")).unwrap_or_default();
     log(format!("{id}: {state}{pid_text}{}", message.map(|m| format!(" ({m})")).unwrap_or_default()));
-    i.runs.insert(id.to_string(), Run { state, pid, since_ms: now_ms(), message });
+    i.seq += 1;
+    let seq = i.seq;
+    i.runs.insert(id.to_string(), Run { state, pid, since_ms: now_ms(), message, seq });
+}
+
+fn is_obs(p: &Proc) -> bool {
+    OBS_EXES.contains(&p.exe.as_str())
+}
+
+/// The `chain.message` code for a refused Start everything.
+fn refusal(e: &StartError) -> &'static str {
+    match e {
+        StartError::Busy => "busy",
+        StartError::Invalid(s) if s.ends_with(": required") => "obs_path_required",
+        StartError::Invalid(s) if s.ends_with(": not_found") => "obs_not_found",
+        StartError::Invalid(s) if s.ends_with(": needs_admin") => "obs_needs_admin",
+        _ => "obs_spawn_failed",
+    }
 }
 
 pub struct Engine {
@@ -84,64 +133,136 @@ impl Engine {
         let e = self.clone();
         self.rt.spawn(async move {
             loop {
-                e.tick();
+                e.tick().await;
                 sleep(e.every).await;
             }
         });
     }
 
+    /// A number for a process list about to be taken: changes made after it are newer than the list.
+    fn ticket(&self) -> u64 {
+        let mut i = self.lock();
+        i.seq += 1;
+        i.seq
+    }
+
     /// One look at the process list: OBS opened or closed, and started programs that went away.
-    pub fn tick(self: &Arc<Self>) {
+    /// A program counts as gone only when its pid is gone, no process runs its program file, and (for
+    /// port / URL waits) its condition no longer holds: a launcher may hand off to another process.
+    /// The look never undoes a change made after it was taken (a start marking a program running, or
+    /// Start everything seeing OBS open).
+    pub async fn tick(self: &Arc<Self>) {
+        let ticket = self.ticket();
         let procs = self.os.processes();
-        let obs = procs.iter().any(|p| OBS_EXES.contains(&p.exe.as_str()));
+        let apps = self.config.get().apps;
+        let alive = |pid: Option<u32>| pid.is_some_and(|pid| procs.iter().any(|p| p.pid == pid));
+        let mut maybe_gone = Vec::new();
+        {
+            let mut i = self.lock();
+            for (id, r) in i.runs.iter_mut() {
+                let watched = matches!(r.state, "running" | "skipped") || (r.state == "failed" && r.pid.is_some());
+                if !watched || r.seq >= ticket || alive(r.pid) {
+                    continue;
+                }
+                let app = apps.iter().find(|a| a.id == *id);
+                if let Some(p) = app.and_then(|a| procs.iter().find(|p| is_program(p, &a.path))) {
+                    log(format!("{id}: now pid {}", p.pid));
+                    r.pid = Some(p.pid);
+                    continue;
+                }
+                maybe_gone.push((id.clone(), app.map(|a| a.wait.clone())));
+            }
+        }
+        let mut answering = Vec::new();
+        for (id, wait) in maybe_gone {
+            let holds = match wait {
+                Some(w) if w.kind == "port" => self.os.port_open(w.value.trim().parse().unwrap_or(0)).await,
+                Some(w) if w.kind == "url" => self.os.url_ok(w.value.trim()).await,
+                _ => false,
+            };
+            answering.push((id, holds));
+        }
+        let obs = procs.iter().any(is_obs);
         let was = {
             let mut i = self.lock();
-            let gone: Vec<String> = i
-                .runs
-                .iter()
-                .filter(|(_, r)| matches!(r.state, "running" | "skipped") && r.pid.is_some_and(|pid| !procs.iter().any(|p| p.pid == pid)))
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in gone {
-                put(&mut i, &id, "stopped", None, None);
+            for (id, holds) in answering {
+                match i.runs.get_mut(&id) {
+                    // Changed since the look: the newer state stands.
+                    Some(r) if r.seq >= ticket => {}
+                    // Its port or page still answers: still running, with no live pid to show.
+                    Some(r) if holds => r.pid = None,
+                    Some(_) => put(&mut i, &id, "stopped", None, None),
+                    None => {}
+                }
             }
-            i.obs.replace(obs)
+            i.record_obs(ticket, obs)
         };
+        // None: a newer look already said whether OBS runs.
         match (was, obs) {
-            (None, true) => log("OBS is already open: nothing is started until it opens again, or Start is used"),
-            (Some(false), true) => {
-                let _ = self.start_profile("OBS opened");
-            }
-            (Some(true), false) => log("OBS closed"),
+            (Some(None), true) => log("OBS is already open: nothing is started until it opens again, or Start is used"),
+            (Some(Some(false)), true) => self.obs_opened(),
+            (Some(Some(true)), false) => log("OBS closed"),
             _ => {}
         }
     }
 
+    /// The watcher saw OBS open: run the profile now, or once the running start ends.
+    fn obs_opened(self: &Arc<Self>) {
+        let mut i = self.lock();
+        if i.obs_wait {
+            drop(i);
+            return log("OBS opened: Start everything goes on with the programs");
+        }
+        if i.busy {
+            let queued = std::mem::replace(&mut i.pending, true);
+            drop(i);
+            return log(if queued { "OBS opened again while a start is running: the profile still runs once after it" } else { "OBS opened while a start is running: the profile runs right after it" });
+        }
+        i.take_slot(None, false);
+        drop(i);
+        log("OBS opened: starting");
+        self.chain(None);
+    }
+
     /// Takes the one start slot.
-    fn begin(&self, why: &str, step: Option<&str>) -> Result<(), StartError> {
+    fn begin(&self, why: &str, step: Option<&str>, obs_wait: bool) -> Result<(), StartError> {
         let mut i = self.lock();
         if i.busy {
             log(format!("{why}: ignored, a start is already running"));
             return Err(StartError::Busy);
         }
         log(format!("{why}: starting"));
-        i.busy = true;
-        i.step = step.map(String::from);
+        i.take_slot(step, obs_wait);
         Ok(())
     }
 
-    fn end(&self) {
+    /// Frees the start slot, or hands it to the profile run OBS opening asked for meanwhile.
+    fn end(self: &Arc<Self>) {
         let mut i = self.lock();
+        if std::mem::take(&mut i.pending) {
+            i.take_slot(None, false);
+            drop(i);
+            log("OBS opened during that start: starting the profile now");
+            return self.chain(None);
+        }
         i.busy = false;
         i.step = None;
+        i.obs_wait = false;
     }
 
-    /// Whether OBS runs right now; also what the watcher compares with, so OBS showing up because of
-    /// Start everything (or before it) is not seen later as "OBS opened".
+    /// Whether OBS runs right now, and whether process `pid` is still alive. Also what the watcher
+    /// compares with, so OBS showing up because of Start everything (or before it) is not seen later
+    /// as "OBS opened".
+    fn look_obs(&self, pid: Option<u32>) -> (bool, bool) {
+        let ticket = self.ticket();
+        let procs = self.os.processes();
+        let open = procs.iter().any(is_obs);
+        self.lock().record_obs(ticket, open);
+        (open, pid.is_some_and(|pid| procs.iter().any(|p| p.pid == pid)))
+    }
+
     fn obs_now(&self) -> bool {
-        let open = self.os.processes().iter().any(|p| OBS_EXES.contains(&p.exe.as_str()));
-        self.lock().obs = Some(open);
-        open
+        self.look_obs(None).0
     }
 
     /// The active profile's switched-on programs, in list order.
@@ -161,33 +282,46 @@ impl Engine {
         });
     }
 
-    fn start_profile(self: &Arc<Self>, why: &str) -> Result<(), StartError> {
-        self.begin(why, None)?;
+    /// The active profile's programs, without touching OBS.
+    pub fn start_programs(self: &Arc<Self>) -> Result<(), StartError> {
+        self.begin("Start the programs", None, false)?;
         self.chain(None);
         Ok(())
     }
 
-    /// The active profile's programs, without touching OBS.
-    pub fn start_programs(self: &Arc<Self>) -> Result<(), StartError> {
-        self.start_profile("Start the programs")
-    }
-
-    /// One program, whether or not it is in the active profile.
+    /// One program, whether or not it is in the active profile. Unknown id, then busy, then invalid.
     pub fn start_app(self: &Arc<Self>, id: &str) -> Result<(), StartError> {
         let app = self.config.get().apps.into_iter().find(|a| a.id == id).ok_or(StartError::NotFound)?;
+        if self.lock().busy {
+            log(format!("Start {id}: ignored, a start is already running"));
+            return Err(StartError::Busy);
+        }
         if app.path.trim().is_empty() {
             return Err(StartError::Invalid(format!("app:{id}.path: required")));
         }
-        self.begin(&format!("Start {id}"), Some(id))?;
+        self.begin(&format!("Start {id}"), Some(id), false)?;
         self.chain(Some(app));
         Ok(())
     }
 
-    /// OBS first (unless it is open already), then the active profile's programs.
+    /// Start everything for a caller that can't show the answer (the tray): a refusal is kept in
+    /// `chain.message` for the page.
+    pub fn start_everything_noted(self: &Arc<Self>) -> Result<(), StartError> {
+        let r = self.start_everything();
+        if let Err(e) = &r {
+            self.lock().message = Some(refusal(e));
+        }
+        r
+    }
+
+    /// OBS first (unless it is open already), then the active profile's programs. When the OBS it
+    /// started is gone at once, or isn't seen within 60 s, the programs aren't started (`chain.message`
+    /// says why), and the watcher still starts them if OBS opens later.
     pub fn start_everything(self: &Arc<Self>) -> Result<(), StartError> {
-        self.begin("Start everything", Some("obs"))?;
+        self.begin("Start everything", Some("obs"), true)?;
         if self.obs_now() {
             log("OBS is open already");
+            self.lock().obs_wait = false;
             self.chain(None);
             return Ok(());
         }
@@ -198,22 +332,39 @@ impl Engine {
             return Err(StartError::Invalid("obs.path: required".into()));
         }
         // OBS looks for its files next to obs64.exe, so it starts in its own folder.
-        if let Err(err) = self.os.spawn(&obs.path, &folder_of(&obs.path), &obs.args, false) {
-            log(format!("OBS could not be started: {err:?}"));
-            self.end();
-            return Err(StartError::Invalid(format!("obs.path: {}", err.code())));
-        }
-        log("OBS started; waiting for it to open");
+        let pid = match self.os.spawn(&obs.path, &folder_of(&obs.path), &obs.args, false) {
+            Ok(pid) => pid,
+            Err(err) => {
+                log(format!("OBS could not be started: {err:?}"));
+                self.end();
+                return Err(StartError::Invalid(format!("obs.path: {}", err.code())));
+            }
+        };
+        log(format!("OBS started (pid {pid}); waiting for it to open"));
         let e = self.clone();
         self.rt.spawn(async move {
             let deadline = Instant::now() + OBS_WAIT;
-            while !e.obs_now() {
-                if Instant::now() >= deadline {
-                    log("OBS didn't open within 60 s; the programs were not started");
-                    return e.end();
+            loop {
+                let (open, alive) = e.look_obs(Some(pid));
+                if open {
+                    break;
                 }
-                sleep(e.every).await;
+                let why = match () {
+                    _ if !alive => "obs_exited",
+                    _ if Instant::now() >= deadline => "obs_not_seen",
+                    _ => {
+                        sleep(e.every).await;
+                        continue;
+                    }
+                };
+                log(match why {
+                    "obs_exited" => "OBS closed right after it was started and no OBS is open; the programs were not started now, the watcher still starts them if OBS opens later",
+                    _ => "OBS didn't open within 60 s; the programs were not started now, the watcher still starts them if OBS opens later",
+                });
+                e.lock().message = Some(why);
+                return e.end();
             }
+            e.lock().obs_wait = false;
             e.run(e.profile_apps()).await;
             e.end();
         });
@@ -239,6 +390,7 @@ impl Engine {
     /// Starts one program: skipped when it already runs, at most one retry, failed with a reason.
     async fn launch(&self, app: &App) {
         let mut why = "spawn_failed";
+        let mut last = None;
         for attempt in 0..2 {
             let retry = (attempt == 1).then_some("retry");
             let pid = match self.find(app) {
@@ -256,16 +408,22 @@ impl Engine {
                     }
                 },
             };
+            last = Some(pid);
             self.set(&app.id, "starting", Some(pid), retry);
             if self.wait(app).await {
                 return self.set(&app.id, "running", Some(self.find(app).unwrap_or(pid)), None);
             }
             why = "timeout";
         }
-        self.set(&app.id, "failed", None, Some(why));
+        // Still alive (only not ready in time): keep its pid, so the poll sees when it goes away.
+        let procs = self.os.processes();
+        let live = last.filter(|pid| procs.iter().any(|p| p.pid == *pid)).or_else(|| procs.iter().find(|p| is_program(p, &app.path)).map(|p| p.pid));
+        self.set(&app.id, "failed", live, Some(why));
     }
 
     /// True once the program's wait-for condition holds, false when its timeout runs out.
+    /// Accepted limitation: a port / URL wait keeps waiting its whole timeout even when the started
+    /// process dies at once, because a launcher stub may exit after handing off to the real program.
     async fn wait(&self, app: &App) -> bool {
         let w = &app.wait;
         if w.kind == "delay" {
@@ -294,7 +452,7 @@ impl Engine {
         json!({ "running": self.lock().obs.unwrap_or(false) })
     }
 
-    /// `{apps: [{id, state, pid, since_ms, message}], chain: {running, step}}`, apps in list order.
+    /// `{apps: [{id, state, pid, since_ms, message}], chain: {running, step, message}}`, apps in list order.
     pub fn view(&self) -> Value {
         let apps = self.config.get().apps;
         let i = self.lock();
@@ -305,7 +463,7 @@ impl Engine {
                 None => json!({ "id": a.id, "state": "stopped", "pid": null, "since_ms": null, "message": null }),
             })
             .collect();
-        json!({ "apps": apps, "chain": { "running": i.busy, "step": i.step } })
+        json!({ "apps": apps, "chain": { "running": i.busy, "step": i.step, "message": i.message } })
     }
 
     /// Waits until no start is running.
@@ -389,7 +547,7 @@ mod tests {
             assert_eq!(t.state(id), ("running".into(), Value::Null), "{id}");
             assert!(t.run(id)["pid"].is_u64() && t.run(id)["since_ms"].is_u64(), "{id}");
         }
-        assert_eq!(t.e.view()["chain"], json!({ "running": false, "step": null }));
+        assert_eq!(t.e.view()["chain"], json!({ "running": false, "step": null, "message": null }));
         let s = &t.os.spawned()[0];
         assert_eq!((s.cwd.as_str(), s.minimized), ("", false));
     }
@@ -457,25 +615,25 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn obs_opening_starts_the_profile_once_and_programs_that_exit_stop() {
         let t = setup(vec![app("a", "process", "", 5)]);
-        t.e.tick();
-        t.e.tick();
+        t.e.tick().await;
+        t.e.tick().await;
         assert_eq!(t.e.obs_view(), json!({ "running": false }));
         assert!(t.os.spawned().is_empty());
         t.os.add("obs64.exe", Some(OBS));
-        t.e.tick();
+        t.e.tick().await;
         t.e.idle().await;
-        t.e.tick();
-        t.e.tick();
+        t.e.tick().await;
+        t.e.tick().await;
         t.e.idle().await;
         assert_eq!(t.e.obs_view(), json!({ "running": true }));
         assert_eq!(t.spawned_paths(), [path("a")]);
         let pid = t.run("a")["pid"].as_u64().unwrap() as u32;
         assert_eq!(t.state("a").0, "running");
         t.os.kill(pid);
-        t.e.tick();
+        t.e.tick().await;
         assert_eq!(t.state("a"), ("stopped".into(), Value::Null));
         sleep(Duration::from_secs(5)).await;
-        t.e.tick();
+        t.e.tick().await;
         assert_eq!(t.os.count(&path("a")), 1, "no crash restart in T3");
     }
 
@@ -500,7 +658,7 @@ mod tests {
         t.e.watch();
         sleep(Duration::from_millis(1500)).await;
         t.e.start_everything().unwrap();
-        assert_eq!(t.e.view()["chain"], json!({ "running": true, "step": "obs" }));
+        assert_eq!(t.e.view()["chain"], json!({ "running": true, "step": "obs", "message": null }));
         assert_eq!(t.e.start_programs(), Err(StartError::Busy));
         t.e.idle().await;
         sleep(Duration::from_secs(5)).await;
@@ -523,5 +681,193 @@ mod tests {
         assert_eq!(t.e.start_everything(), Err(StartError::Invalid("obs.path: not_found".into())));
         assert_eq!(t.e.view()["chain"]["running"], false);
         assert_eq!(t.spawned_paths(), [OBS]);
+    }
+
+    // ------------------------------------------------------------ T3b
+
+    fn chain_message(t: &T) -> Value {
+        t.e.view()["chain"]["message"].clone()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn f1_obs_opening_during_a_start_runs_the_profile_once_right_after() {
+        let t = setup(vec![app("a", "process", "", 5), app("slow", "delay", "5", 30)]);
+        t.e.tick().await;
+        t.e.start_app("slow").unwrap();
+        let obs = t.os.add("obs64.exe", Some(OBS));
+        t.e.tick().await;
+        // OBS closes and opens again during the same start: still one queued run.
+        t.os.kill(obs);
+        t.e.tick().await;
+        t.os.add("obs64.exe", Some(OBS));
+        t.e.tick().await;
+        assert_eq!(t.os.count(&path("a")), 0, "nothing more starts while the slot is busy");
+        t.e.idle().await;
+        assert_eq!(t.os.count(&path("a")), 1);
+        assert_eq!(t.os.count(&path("slow")), 1);
+        // One queued run, not two: a second one would show a as skipped.
+        assert_eq!(t.state("a"), ("running".into(), Value::Null));
+        assert_eq!(t.state("slow"), ("skipped".into(), json!("already_running")));
+        assert_eq!(t.e.view()["chain"]["running"], false);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn f2_a_look_taken_before_a_newer_change_does_not_undo_it() {
+        let t = setup(vec![app("a", "process", "", 5), app("b", "process", "", 5)]);
+        t.cfg.update(|c| c.profile_mut("stream").map(|p| p.apps.retain(|x| x == "a"))).unwrap();
+        t.e.tick().await;
+        // OBS opens through Start everything right after the watcher's look (which still says closed).
+        let (os, e) = (t.os.clone(), t.e.clone());
+        t.os.after_next_list(move || {
+            os.add("obs64.exe", Some(OBS));
+            e.start_everything().unwrap();
+        });
+        t.e.tick().await;
+        assert_eq!(t.e.obs_view(), json!({ "running": true }), "no phantom OBS close");
+        t.e.tick().await;
+        t.e.idle().await;
+        t.e.tick().await;
+        t.e.idle().await;
+        assert_eq!(t.os.count(&path("a")), 1);
+        assert_eq!(t.state("a"), ("running".into(), Value::Null), "no second run from a flap");
+        // b is marked running (by its start) right after the watcher's look, which doesn't list it yet.
+        let (os, e) = (t.os.clone(), t.e.clone());
+        t.os.after_next_list(move || {
+            let pid = os.add("b.exe", Some(&path("b")));
+            e.set("b", "running", Some(pid), None);
+        });
+        t.e.tick().await;
+        assert_eq!(t.state("b").0, "running", "a fresh running app is not marked stopped");
+        t.e.tick().await;
+        assert_eq!(t.state("b").0, "running");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn f3_a_running_app_whose_pid_exits_stays_running_while_its_program_or_condition_lives() {
+        let t = setup(vec![app("pt", "port", "9700", 5), app("u", "url", "http://127.0.0.1:9800/", 5), app("dl", "delay", "0", 5)]);
+        t.os.set_port(9700, true);
+        t.os.set_url("http://127.0.0.1:9800/", true);
+        t.e.start_programs().unwrap();
+        t.e.idle().await;
+        let pid = |id: &str| t.run(id)["pid"].as_u64().unwrap() as u32;
+        let (pt, u, dl) = (pid("pt"), pid("u"), pid("dl"));
+        // Launcher stubs: the spawned pid exits; dl's program goes on under another pid.
+        let dl2 = t.os.add("dl.exe", Some(&path("dl")));
+        for p in [pt, u, dl] {
+            t.os.kill(p);
+        }
+        t.e.tick().await;
+        for id in ["pt", "u", "dl"] {
+            assert_eq!(t.state(id).0, "running", "{id}");
+        }
+        assert_eq!(t.run("dl")["pid"], dl2);
+        // Gone for real: no pid, no program, no answer.
+        t.os.set_port(9700, false);
+        t.os.set_url("http://127.0.0.1:9800/", false);
+        t.os.kill(dl2);
+        t.e.tick().await;
+        for id in ["pt", "u", "dl"] {
+            assert_eq!(t.state(id), ("stopped".into(), Value::Null), "{id}");
+        }
+        assert_eq!(t.spawned_paths(), ["pt", "u", "dl"].map(path), "nothing is started by the poll");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn f4_failed_keeps_a_live_pid_and_goes_to_stopped_when_it_exits() {
+        let t = setup(vec![app("q", "port", "9600", 5)]);
+        t.e.start_programs().unwrap();
+        t.e.idle().await;
+        assert_eq!(t.state("q"), ("failed".into(), json!("timeout")));
+        assert_eq!(t.os.count(&path("q")), 1, "the retry waited for the same process");
+        let pid = t.run("q")["pid"].as_u64().expect("the live pid is kept") as u32;
+        t.e.tick().await;
+        assert_eq!(t.state("q"), ("failed".into(), json!("timeout")));
+        t.os.kill(pid);
+        t.e.tick().await;
+        assert_eq!(t.state("q"), ("stopped".into(), Value::Null));
+        assert_eq!(t.run("q")["pid"], Value::Null);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn f5_start_everything_stops_waiting_when_the_obs_it_started_exits() {
+        let t = setup(vec![app("a", "process", "", 5)]);
+        t.os.script(OBS, vec![Outcome::Never]);
+        let t0 = Instant::now();
+        t.e.start_everything().unwrap();
+        assert_eq!(chain_message(&t), Value::Null);
+        t.e.idle().await;
+        assert!(Instant::now() - t0 < Duration::from_secs(5), "{:?}", Instant::now() - t0);
+        assert_eq!(t.e.view()["chain"], json!({ "running": false, "step": null, "message": "obs_exited" }));
+        assert_eq!(t.spawned_paths(), [OBS]);
+        // The next start clears it.
+        t.e.start_programs().unwrap();
+        assert_eq!(chain_message(&t), Value::Null);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn f5_start_everything_where_obs_never_appears_frees_the_slot_and_the_watcher_still_picks_it_up() {
+        let t = setup(vec![app("a", "process", "", 5)]);
+        // The OBS process stays alive but isn't seen as OBS until 90 s.
+        t.os.script(OBS, vec![Outcome::Appear(Duration::from_secs(90))]);
+        t.e.watch();
+        sleep(Duration::from_millis(1500)).await;
+        let t0 = Instant::now();
+        t.e.start_everything().unwrap();
+        t.e.idle().await;
+        let waited = Instant::now() - t0;
+        assert!(waited >= Duration::from_secs(60) && waited < Duration::from_secs(63), "{waited:?}");
+        assert_eq!(t.e.view()["chain"], json!({ "running": false, "step": null, "message": "obs_not_seen" }));
+        assert_eq!(t.spawned_paths(), [OBS], "no program is started");
+        assert_eq!(t.e.start_programs().map(|_| ()), Ok(()), "the slot is free");
+        t.e.idle().await;
+        assert_eq!(t.spawned_paths(), [OBS.to_string(), path("a")]);
+        t.os.kill(t.run("a")["pid"].as_u64().unwrap() as u32);
+        sleep(Duration::from_secs(40)).await;
+        t.e.idle().await;
+        assert_eq!(t.e.obs_view(), json!({ "running": true }));
+        assert_eq!(t.spawned_paths(), [OBS.to_string(), path("a"), path("a")], "the watcher ran the profile when OBS opened");
+        assert_eq!(chain_message(&t), Value::Null);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn f6_start_app_answers_busy_before_invalid() {
+        let t = setup(vec![app("slow", "delay", "5", 30), app("nopath", "process", "", 5)]);
+        t.cfg.update(|c| c.app_mut("nopath").map(|a| {
+            a.path.clear();
+            a.enabled = false;
+        }))
+        .unwrap();
+        assert_eq!(t.e.start_app("nopath"), Err(StartError::Invalid("app:nopath.path: required".into())));
+        t.e.start_app("slow").unwrap();
+        assert_eq!(t.e.start_app("nopath"), Err(StartError::Busy));
+        assert_eq!(t.e.start_app("nope"), Err(StartError::NotFound));
+        t.e.idle().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn f7_tray_refusals_are_kept_in_chain_message() {
+        let t = setup(vec![app("slow", "delay", "5", 30)]);
+        t.cfg.update(|c| Ok(c.obs.path.clear())).unwrap();
+        assert_eq!(t.e.start_everything_noted(), Err(StartError::Invalid("obs.path: required".into())));
+        assert_eq!(t.e.view()["chain"], json!({ "running": false, "step": null, "message": "obs_path_required" }));
+        t.cfg.update(|c| Ok(c.obs.path = OBS.into())).unwrap();
+        let cases = [(SpawnError::NotFound, "obs_not_found"), (SpawnError::NeedsAdmin, "obs_needs_admin"), (SpawnError::Other("error 5".into()), "obs_spawn_failed")];
+        for (err, code) in cases {
+            t.os.script(OBS, vec![Outcome::Fail(err)]);
+            assert!(t.e.start_everything_noted().is_err());
+            assert_eq!(chain_message(&t), json!(code));
+            assert_eq!(t.e.view()["chain"]["running"], false);
+        }
+        t.e.start_programs().unwrap();
+        assert_eq!(chain_message(&t), Value::Null, "cleared at the next start");
+        assert_eq!(t.e.start_everything_noted(), Err(StartError::Busy));
+        assert_eq!(t.e.view()["chain"], json!({ "running": true, "step": null, "message": "busy" }));
+        t.e.idle().await;
+        // A refusal from the page (it gets its own answer) isn't kept.
+        t.e.start_programs().unwrap();
+        assert_eq!(t.e.start_everything(), Err(StartError::Busy));
+        assert_eq!(chain_message(&t), Value::Null);
+        t.e.idle().await;
+        assert_eq!(t.os.count(OBS), 3);
     }
 }
