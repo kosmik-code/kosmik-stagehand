@@ -74,8 +74,17 @@
 
   <!-- ============================================================ Settings tab -->
   <main id="tab-settings" class="layout" data-panel="settings" hidden>
-    <div class="col main"><section class="card"><h2 data-i18n="settings.title">Settings</h2><div id="settings"></div></section></div>
-    <aside class="col side"></aside>
+    <div class="col main">
+      <section class="card"><h2 data-i18n="settings.title">Settings</h2><div id="settings"></div></section>
+      <section class="card"><h2 data-i18n="hooks.title">Stream Deck</h2><div id="hooks"></div></section>
+    </div>
+    <aside class="col side">
+      <section class="card" id="hotkeys" hidden>
+        <h2 data-i18n="hk.title">Hotkeys</h2>
+        <p class="hint" data-i18n="hk.anywhere">Work anywhere, even inside a game. A Stream Deck's “Hotkey” action can press them for you.</p>
+        <div id="hk-rows"></div>
+      </section>
+    </aside>
   </main>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

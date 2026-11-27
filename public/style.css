@@ -42,6 +42,24 @@ label.check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 /* Hotkeys: the keys as key caps, with Change / Default / Off next to them. */
 .hk-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
 .hk-row:first-child { border-top: 0; }
+.hk-label { font-weight: 600; flex: 1 1 100%; }
+.hk-keys { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; }
+.hk-keys kbd { font: 600 13px var(--mono); padding: 3px 8px; border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: var(--radius-sm); background: var(--raised); color: var(--heading); }
+.hk-keys .kbd-plus { color: var(--muted); }
+.hk-keys.capturing { padding: 0 10px; border: 1px dashed var(--accent); border-radius: var(--radius-sm); color: var(--accent-text); outline: none; }
+.hk-actions { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.hk-error { flex-basis: 100%; margin: 0; }
+
+/* Stream Deck: how-to, then one row per hook address (name, the address, Copy). */
+.hook-steps { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+.hook-list { display: grid; }
+.hook-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "label label" "url copy"; align-items: center; gap: 4px 8px; padding: 8px 0; border-top: 1px solid var(--line); }
+.hook-row:first-child { border-top: 0; }
+.hook-label { grid-area: label; font-weight: 600; overflow-wrap: anywhere; }
+.hook-row > input { grid-area: url; min-width: 0; }
+.hook-row > button { grid-area: copy; }
+.hook-renew { padding-top: 12px; border-top: 1px solid var(--line); }
+.hook-renew .hint { margin: 0; }
 
 /* ---------- forms ---------- */
 .field > .label { font: 600 12.5px var(--font); color: var(--muted); }

@@ -104,6 +104,7 @@ function setTab(next) {
     else a.removeAttribute("aria-current");
   });
   if (tab === "programs") loadPresets();
+  if (tab === "settings") loadHooks();
 }
 addEventListener("hashchange", () => setTab(location.hash.slice(1)));
 
@@ -130,6 +131,8 @@ function apply(state, force = false) {
   renderBoard(force);
   renderPrograms(force);
   renderSettings(force);
+  renderHooks(force);
+  renderHotkeys(force);
   renderCheck(force);
   if (force) renderEdit();
 }
@@ -967,6 +970,178 @@ async function saveSettings(d) {
     settingsErrors = e.data.errors;
     renderSettings(true);
   }
+}
+
+// ---------------------------------------------------------------- settings tab: Stream Deck
+
+/** { base, actions } from /api/hooks. It holds the secret token, so it's asked for apart (never in the state). */
+let hooks = null;
+let hooksSig = "";
+const HOOK_LABELS = { "start-everything": "hooks.a.startEverything", "start-programs": "hooks.a.startPrograms", "stop-all": "hooks.a.stopAll", preflight: "hooks.a.preflight" };
+
+async function loadHooks() {
+  try {
+    const res = await fetch("/api/hooks");
+    if (res.ok) hooks = await res.json();
+  } catch {
+    // asked again on the next visit
+  }
+  renderHooks(true);
+}
+
+/** Copies an address; when the browser won't, it's selected so Ctrl+C does it. */
+async function copyHook(url, input) {
+  try {
+    await navigator.clipboard.writeText(url);
+    toast(t("hooks.copied"));
+  } catch {
+    input.focus();
+    input.select();
+    toast(t("hooks.copyManual"), "warn");
+  }
+}
+
+async function renewHooks() {
+  if (!confirm(t("hooks.confirmNew"))) return;
+  try {
+    hooks = await api("/api/hooks/token", "POST", {});
+    renderHooks(true);
+    toast(t("hooks.renewed"));
+  } catch (e) {
+    toast(errorText(e), "bad");
+  }
+}
+
+function hookRow(label, url, key) {
+  const input = h("input", { type: "text", readonly: true, class: "mono-input", spellcheck: "false", value: url, "aria-label": label, "data-key": `url:${key}`, onfocus: (e) => e.target.select() });
+  return h("div", { class: "hook-row" },
+    h("span", { class: "hook-label", text: label }),
+    input,
+    h("button", { type: "button", class: "small", "data-key": `copy:${key}`, text: t("hooks.copy"), "aria-label": t("hooks.copyAria", { name: label }), onclick: () => copyHook(url, input) }));
+}
+
+/** How to set up a key, one address per action (programs and profiles come from the config), and new addresses. */
+function renderHooks(force = false) {
+  const cfg = S?.config;
+  if (!cfg) return;
+  const sig = JSON.stringify([hooks, cfg.apps.map((a) => [a.id, a.name]), cfg.profiles.map((p) => [p.id, p.name]), getLanguage()]);
+  if (sig === hooksSig && !force) return;
+  hooksSig = sig;
+  const intro = [
+    h("p", { class: "hint rule", text: t("hooks.intro") }),
+    h("ol", { class: "hook-steps" }, ...["hooks.step1", "hooks.step2", "hooks.step3"].map((k) => h("li", { text: t(k) }))),
+  ];
+  if (!hooks?.base) return rebuild($("#hooks"), h("div", { class: "stack" }, ...intro, h("p", { class: "empty", text: t("hooks.loading") })));
+  const list = (rows) => h("div", { class: "hook-list" }, ...rows);
+  const url = (action) => `${hooks.base}${action}`;
+  rebuild($("#hooks"),
+    h("div", { class: "stack" },
+      ...intro,
+      h("h3", { text: t("hooks.main") }),
+      list(Object.entries(HOOK_LABELS).map(([action, key]) => hookRow(t(key), url(action), action))),
+      cfg.apps.length ? h("h3", { text: t("hooks.restartTitle") }) : null,
+      cfg.apps.length ? list(cfg.apps.map((a) => hookRow(t("hooks.a.restart", { name: a.name }), url(`restart/${a.id}`), `restart/${a.id}`))) : null,
+      h("h3", { text: t("hooks.profileTitle") }),
+      list(cfg.profiles.map((p) => hookRow(t("hooks.a.profile", { name: p.name }), url(`profile/${p.id}`), `profile/${p.id}`))),
+      h("div", { class: "stack hook-renew" },
+        h("p", { class: "hint", text: t("hooks.secret") }),
+        h("div", { class: "actions" }, h("button", { type: "button", class: "danger", "data-key": "hooks-renew", text: t("hooks.renew"), onclick: renewHooks })))));
+}
+
+// ---------------------------------------------------------------- settings tab: hotkeys
+
+const HK_LABELS = { start_everything: "hk.startEverything", stop_all: "hk.stopAll", next_profile: "hk.nextProfile" };
+let hkCapture = null; // action id waiting for a new key combination
+let hkError = null; // why the last combination was refused
+let hkSig = "";
+
+/** "Ctrl+Alt+Shift+S" as key caps; "no hotkey" when there's none. */
+function keyCaps(key) {
+  if (!key) return [h("span", { class: "hint", text: t("hk.none") })];
+  return key.split("+").flatMap((k, i) => (i ? [h("span", { class: "kbd-plus", text: "+" }), h("kbd", { text: k })] : [h("kbd", { text: k })]));
+}
+
+/** The combination a keydown makes, in the app's form, or null for keys hotkeys can't use. */
+function comboFromEvent(e) {
+  let m;
+  let key = null;
+  if ((m = /^Key([A-Z])$/.exec(e.code))) key = m[1];
+  else if ((m = /^Digit(\d)$/.exec(e.code))) key = m[1];
+  else if ((m = /^F(\d{1,2})$/.exec(e.code)) && +m[1] >= 1 && +m[1] <= 24) key = `F${m[1]}`;
+  if (!key) return null;
+  return [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", key].filter(Boolean).join("+");
+}
+
+async function setHotkey(id, key) {
+  try {
+    await api("/api/hotkeys", "PUT", { id, key });
+    hkError = null;
+    await endCapture();
+  } catch (err) {
+    hkError = err.data?.error ?? "failed";
+    renderHotkeys(true);
+  }
+}
+
+async function startCapture(id) {
+  hkCapture = id;
+  hkError = null;
+  renderHotkeys(true);
+  // Let go of the hotkeys meanwhile, so even the current combination reaches this page.
+  await api("/api/hotkeys/pause", "POST", { paused: true }).catch(() => {});
+  $("#hk-capture")?.focus();
+}
+
+async function endCapture() {
+  const was = hkCapture;
+  hkCapture = null;
+  renderHotkeys(true);
+  if (was) await api("/api/hotkeys/pause", "POST", { paused: false }).catch(() => {});
+}
+
+window.addEventListener("keydown", (e) => {
+  if (!hkCapture) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.key === "Escape") return endCapture();
+  if (["Control", "Alt", "Shift", "Meta", "AltGraph", "OS"].includes(e.key)) return; // wait for the real key
+  const combo = comboFromEvent(e);
+  if (!combo) {
+    hkError = "unsupported_key";
+    return renderHotkeys(true);
+  }
+  setHotkey(hkCapture, combo);
+}, true);
+
+/** One row per hotkey: what it does, its keys, and Change / Default / Off. */
+function renderHotkeys(force = false) {
+  const box = $("#hotkeys");
+  const list = Array.isArray(S?.hotkeys) && S.hotkeys.length ? S.hotkeys : null;
+  box.hidden = !list;
+  if (!list) return;
+  const sig = JSON.stringify([list, hkCapture, hkError, getLanguage()]);
+  if (sig === hkSig && !force) return;
+  hkSig = sig;
+  $("#hk-rows").replaceChildren(...list.map((k) => {
+    const capturing = hkCapture === k.id;
+    const err = capturing ? hkError : k.error;
+    const errKey = err ? (has(`hk.err.${err}`) ? `hk.err.${err}` : "hk.err.failed") : null;
+    return h("div", { class: "hk-row" },
+      h("span", { class: "hk-label", text: t(HK_LABELS[k.id] ?? k.id) }),
+      capturing
+        ? h("span", { class: "hk-keys capturing", id: "hk-capture", tabindex: "-1", role: "status", text: t("hk.press") })
+        : h("span", { class: "hk-keys" }, ...keyCaps(k.key)),
+      h("span", { class: "hk-actions" },
+        capturing
+          ? h("button", { type: "button", class: "small", text: t("hk.cancel"), onclick: () => endCapture() })
+          : h("button", { type: "button", class: "small", text: t("hk.change"), disabled: hkCapture != null, onclick: () => startCapture(k.id) }),
+        // An action that is off out of the box has no default to go back to: Off covers it.
+        !capturing && k.default && k.key !== k.default ? h("button", { type: "button", class: "small", text: t("hk.default", { key: k.default }), onclick: () => setHotkey(k.id, k.default) }) : null,
+        !capturing && k.key ? h("button", { type: "button", class: "small", text: t("hk.off"), onclick: () => setHotkey(k.id, "") }) : null,
+      ),
+      errKey ? h("p", { class: "msg tone-bad hk-error", text: t(errKey) }) : null,
+    );
+  }));
 }
 
 async function poll() {
