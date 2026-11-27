@@ -127,6 +127,7 @@ function apply(state, force = false) {
   S = state;
   renderPill();
   renderUpdate(force);
+  renderBoard(force);
   renderPrograms(force);
   renderSettings(force);
   if (force) renderEdit();
@@ -261,6 +262,47 @@ function rebuild(box, ...kids) {
   const key = box.contains(document.activeElement) ? document.activeElement.dataset.key : null;
   box.replaceChildren(...kids);
   if (key) box.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
+}
+
+// ---------------------------------------------------------------- status tab (the full board comes later)
+
+let boardSig = "";
+const RUN_TONE = { running: "ok", skipped: "ok", starting: "warn", closing: "warn", failed: "bad" };
+
+function renderBoard(force = false) {
+  const cfg = S?.config;
+  const eng = S?.engine;
+  if (!cfg || !eng) return;
+  const sig = JSON.stringify([eng, cfg.apps.map((a) => a.name), cfg.active_profile, getLanguage()]);
+  if (sig === boardSig && !force) return;
+  boardSig = sig;
+  const busy = eng.chain.running;
+  const name = (id) => cfg.apps.find((a) => a.id === id)?.name ?? id;
+  const step = eng.chain.step;
+  const note = !busy ? t("status.hint", { profile: activeProfile(cfg).name })
+    : step === "obs" ? t("status.waitObs")
+    : step ? t("status.starting", { name: name(step) }) : t("status.busy");
+  rebuild($("#board"),
+    h("div", { class: "actions" },
+      h("button", { type: "button", class: "primary", "data-key": "start-all", disabled: busy, text: t("status.startAll"), onclick: () => start("/api/start/everything") }),
+      h("button", { type: "button", "data-key": "start-programs", disabled: busy, text: t("status.startPrograms"), onclick: () => start("/api/start/programs") })),
+    h("p", { class: "hint", role: "status", text: note }),
+    eng.apps.length
+      ? h("ul", { class: "run-list" }, ...eng.apps.map((r) =>
+          h("li", { class: "run-row" },
+            h("strong", { text: name(r.id) }),
+            h("span", { class: `badge${RUN_TONE[r.state] ? ` tone-${RUN_TONE[r.state]}` : ""}`, text: t(`run.${r.state}`) }),
+            r.message ? h("span", { class: `hint${r.state === "failed" ? " tone-bad" : ""}`, text: t(`run.msg.${r.message}`) }) : null)))
+      : h("p", { class: "empty", text: t("programs.empty") }));
+}
+
+async function start(path) {
+  try {
+    await api(path, "POST", {});
+    toast(t("status.started"));
+  } catch (e) {
+    toast(e.status === 409 ? t("status.busyErr") : errorText(e), "bad");
+  }
 }
 
 // ---------------------------------------------------------------- programs tab

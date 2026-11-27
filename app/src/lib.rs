@@ -2,6 +2,7 @@
 //! control page. The tray app (main.rs) is a thin shell around `start`.
 
 pub mod config;
+pub mod engine;
 pub mod hotkeys;
 pub mod log;
 pub mod presets;
@@ -53,6 +54,7 @@ pub struct App {
     pub server: Arc<server::ServerHandle>,
     pub hotkeys: Arc<hotkeys::Hotkeys>,
     pub config: Arc<config::Config>,
+    pub engine: Arc<engine::Engine>,
 }
 
 #[derive(Debug)]
@@ -83,11 +85,13 @@ pub async fn start(opts: Options) -> Result<App, StartError> {
     })?;
     let hotkeys = hotkeys::Hotkeys::load(&opts.data_dir, &HOTKEYS);
     let config = config::Config::load(&opts.data_dir);
+    let engine = engine::Engine::new(Arc::new(procs::WinOs), config.clone(), std::time::Duration::from_secs(1));
+    engine.watch();
     let public = match opts.public_dir {
         Some(dir) => server::PublicFiles::Disk(dir),
         None => server::PublicFiles::Embedded(&PUBLIC),
     };
-    let server = Arc::new(server::start_server(listener, server::ServerOptions { public, hotkeys: hotkeys.clone(), config: config.clone() }).await.map_err(other)?);
+    let server = Arc::new(server::start_server(listener, server::ServerOptions { public, hotkeys: hotkeys.clone(), config: config.clone(), engine: engine.clone() }).await.map_err(other)?);
     log::line(format!("Control page: {}/", server.url));
-    Ok(App { url: server.url.clone(), data_dir: opts.data_dir, server, hotkeys, config })
+    Ok(App { url: server.url.clone(), data_dir: opts.data_dir, server, hotkeys, config, engine })
 }

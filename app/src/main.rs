@@ -19,6 +19,7 @@ use tauri_plugin_opener::OpenerExt;
 #[derive(Clone, Copy)]
 struct Text {
     open: &'static str,
+    start_all: &'static str,
     autostart: &'static str,
     quit: &'static str,
     update: &'static str,
@@ -36,6 +37,7 @@ fn text() -> Text {
     if spanish() {
         Text {
             open: "Abrir Kosmik Stagehand",
+            start_all: "Arrancar todo",
             autostart: "Iniciar con Windows",
             quit: "Salir",
             update: "Instalar la actualización {version}",
@@ -46,6 +48,7 @@ fn text() -> Text {
     } else {
         Text {
             open: "Open Kosmik Stagehand",
+            start_all: "Start everything",
             autostart: "Start with Windows",
             quit: "Quit",
             update: "Install update {version}",
@@ -196,10 +199,11 @@ fn main() {
             }
             let _ = std::fs::write(&marker, "");
             let open = MenuItem::with_id(app, "open", t.open, true, None::<&str>)?;
+            let start_all = MenuItem::with_id(app, "start-all", t.start_all, true, None::<&str>)?;
             let auto = CheckMenuItem::with_id(app, "autostart", t.autostart, true, launcher.is_enabled().unwrap_or(false), None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", t.quit, true, None::<&str>)?;
             let sep = || PredefinedMenuItem::separator(app);
-            let menu = Menu::with_items(app, &[&open, &sep()?, &auto, &quit])?;
+            let menu = Menu::with_items(app, &[&open, &start_all, &sep()?, &auto, &quit])?;
             // An "Install update" line joins the top of this menu when there is one.
             let updates = updates::Updates::new(
                 app.handle().clone(),
@@ -217,6 +221,7 @@ fn main() {
             let bound: Bound = Arc::new(Mutex::new(Vec::new()));
             let b = bound.clone();
             let hotkeys = started.hotkeys.clone();
+            let engine = started.engine.clone();
             let started = Arc::new(started);
             let for_keys = started.clone();
             app.handle().plugin(
@@ -246,6 +251,12 @@ fn main() {
                 })
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "open" => open_page(app),
+                    // OBS first, then the programs; refusals (one already running, no OBS program) are logged.
+                    "start-all" => {
+                        if let Err(e) = engine.start_everything() {
+                            log::line(format!("Start everything from the tray: {e:?}"));
+                        }
+                    }
                     "update" => updates.install(),
                     "autostart" => {
                         let l = app.autolaunch();

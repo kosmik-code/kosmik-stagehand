@@ -6,6 +6,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use crate::config::{App, ChangeError};
+use crate::engine::{Engine, StartError};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -139,6 +140,7 @@ struct AppState {
     origins: HashSet<String>,
     hotkeys: Arc<crate::hotkeys::Hotkeys>,
     config: Arc<crate::config::Config>,
+    engine: Arc<Engine>,
 }
 
 impl AppState {
@@ -149,7 +151,15 @@ impl AppState {
             "update": self.update.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             "hotkeys": self.hotkeys.view(),
             "config": self.config.view(),
+            "obs": self.engine.obs_view(),
+            "engine": self.engine.view(),
         })
+    }
+
+    /// Answers a start with the full state, or why it was refused.
+    fn started(&self, r: Result<(), StartError>) -> Res {
+        r.map_err(HttpError::from)?;
+        self.ok(200)
     }
 
     fn ok(&self, status: u16) -> Res {
@@ -188,6 +198,9 @@ impl AppState {
                 }))
             }
             ("DELETE", ["apps", id]) => self.changed(cfg.update(|c| c.remove_app(id))),
+            ("POST", ["apps", id, "start"]) => self.started(self.engine.start_app(id)),
+            ("POST", ["start", "everything"]) => self.started(self.engine.start_everything()),
+            ("POST", ["start", "programs"]) => self.started(self.engine.start_programs()),
             ("POST", ["apps", id, "move"]) => {
                 let body = read_json(req).await?;
                 let to = body["to"].as_u64().ok_or_else(|| invalid("to: invalid_type".into()))?;
@@ -242,6 +255,16 @@ impl AppState {
 
 fn invalid(error: String) -> HttpError {
     HttpError::from(ChangeError::Invalid(vec![error]))
+}
+
+impl From<StartError> for HttpError {
+    fn from(e: StartError) -> Self {
+        match e {
+            StartError::Busy => HttpError::new(409, "a start is already running"),
+            StartError::NotFound => HttpError::new(404, "not found"),
+            StartError::Invalid(error) => invalid(error),
+        }
+    }
 }
 
 impl From<ChangeError> for HttpError {
@@ -331,6 +354,7 @@ pub struct ServerOptions {
     pub public: PublicFiles,
     pub hotkeys: Arc<crate::hotkeys::Hotkeys>,
     pub config: Arc<crate::config::Config>,
+    pub engine: Arc<Engine>,
 }
 
 pub struct ServerHandle {
@@ -365,7 +389,7 @@ pub async fn start_server(listener: TcpListener, opts: ServerOptions) -> std::io
     let port = listener.local_addr()?.port();
     let hosts: HashSet<String> = [format!("127.0.0.1:{port}"), format!("localhost:{port}")].into();
     let origins = hosts.iter().map(|h| format!("http://{h}")).collect();
-    let state = Arc::new(AppState { public: opts.public, update: Mutex::new(Value::Null), installer: Mutex::new(None), hosts, origins, hotkeys: opts.hotkeys, config: opts.config });
+    let state = Arc::new(AppState { public: opts.public, update: Mutex::new(Value::Null), installer: Mutex::new(None), hosts, origins, hotkeys: opts.hotkeys, config: opts.config, engine: opts.engine });
     let app = axum::Router::new().fallback(handle).with_state(state.clone());
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -384,6 +408,7 @@ pub mod tests {
         pub srv: ServerHandle,
         http: reqwest::Client,
         pub dir: tempfile::TempDir,
+        pub fake: Arc<crate::procs::fake::FakeOs>,
     }
 
     impl Ctx {
@@ -406,8 +431,11 @@ pub mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hotkeys = crate::hotkeys::Hotkeys::load(dir.path(), &crate::HOTKEYS);
         let config = crate::config::Config::load(dir.path());
-        let srv = start_server(listener, ServerOptions { public: PublicFiles::Embedded(&crate::PUBLIC), hotkeys, config }).await.unwrap();
-        Ctx { url: srv.url.clone(), port: srv.port, srv, http: reqwest::Client::new(), dir }
+        // Never the real Windows calls here: a test must not start OBS or anything else.
+        let fake = crate::procs::fake::FakeOs::new();
+        let engine = Engine::new(fake.clone(), config.clone(), std::time::Duration::from_secs(1));
+        let srv = start_server(listener, ServerOptions { public: PublicFiles::Embedded(&crate::PUBLIC), hotkeys, config, engine }).await.unwrap();
+        Ctx { url: srv.url.clone(), port: srv.port, srv, http: reqwest::Client::new(), dir, fake }
     }
 
     pub async fn raw_status(port: u16, host: &str, path: &str) -> u16 {
@@ -636,5 +664,32 @@ pub mod tests {
         let text = c.call(M::GET, "/api/state", None).send().await.unwrap().text().await.unwrap();
         assert!(!text.contains(&token) && !text.contains("hooks_token"));
         assert!(cfg.get("hooks_token").is_none());
+    }
+
+    // ------------------------------------------------------------ start API
+
+    #[tokio::test]
+    async fn start_actions_answer_with_the_state_and_one_start_runs_at_a_time() {
+        let c = serve().await;
+        c.ok(M::PUT, "/api/settings", Some(json!({ "obs": { "path": "" } }))).await;
+        c.refused(M::POST, "/api/start/everything", json!({}), 400, "obs.path: required").await;
+        assert!(c.fake.spawned().is_empty());
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        assert_eq!(s["obs"], json!({ "running": false }));
+        assert_eq!(s["engine"], json!({ "apps": [], "chain": { "running": false, "step": null } }));
+
+        c.ok(M::POST, "/api/apps", Some(json!({ "name": "Slow", "path": r"C:\T\slow.exe", "wait": { "kind": "delay", "value": "5" } }))).await;
+        let (status, s) = c.json(M::POST, "/api/start/programs", None).await;
+        assert_eq!(status, 200);
+        assert_eq!(s["engine"]["chain"]["running"], true);
+        assert_eq!(s["config"]["apps"][0]["id"], "slow");
+        for p in ["/api/start/programs", "/api/start/everything", "/api/apps/slow/start"] {
+            let (status, body) = c.json(M::POST, p, None).await;
+            assert_eq!((status, body["error"].as_str()), (409, Some("a start is already running")), "{p}");
+        }
+        assert_eq!(c.json(M::POST, "/api/apps/nope/start", None).await.0, 404);
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        assert_eq!((s["engine"]["apps"][0]["id"].as_str(), s["engine"]["apps"][0]["state"].as_str()), (Some("slow"), Some("starting")));
+        assert_eq!(c.fake.count(r"C:\T\slow.exe"), 1);
     }
 }
