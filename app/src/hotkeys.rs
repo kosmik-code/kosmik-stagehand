@@ -264,7 +264,7 @@ mod tests {
         let hk = Hotkeys::load(dir.path(), &ACTIONS);
         assert_eq!(hk.keys(), vec![("hide".into(), "Alt+F9".into()), ("next".into(), "Ctrl+Alt+Shift+N".into())], "unusable entries fall back to the default");
 
-        let mut changes = hk.changes();
+        let changes = hk.changes();
         assert_eq!(hk.set("next", "Alt+F9"), Err("in_use_here"));
         assert_eq!(hk.set("next", "Shift+N"), Err("needs_modifier"));
         assert_eq!(hk.set("nope", "Alt+1"), Err("unknown_action"));
