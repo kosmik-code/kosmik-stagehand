@@ -5,6 +5,7 @@ pub mod config;
 pub mod hotkeys;
 pub mod log;
 pub mod presets;
+pub mod procs;
 pub mod server;
 
 use include_dir::{Dir, include_dir};

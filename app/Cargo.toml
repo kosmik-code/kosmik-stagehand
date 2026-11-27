@@ -37,6 +37,8 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 tempfile = "3"
+# Paused time for the engine tests.
+tokio = { version = "1", features = ["test-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 
 [profile.release]
