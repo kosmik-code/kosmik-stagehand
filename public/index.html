@@ -49,8 +49,17 @@
 
   <!-- ============================================================ Programs tab -->
   <main id="tab-programs" class="layout" data-panel="programs" hidden>
-    <div class="col main"><section class="card"><h2 data-i18n="programs.title">Programs to start</h2><div id="programs"></div></section></div>
-    <aside class="col side"></aside>
+    <div class="col main">
+      <section class="card"><h2 data-i18n="profiles.title">Profiles</h2><div id="profiles"></div></section>
+      <section class="card">
+        <div class="row-between"><h2 data-i18n="programs.title">Programs to start</h2><p class="hint" data-i18n="programs.order">They start from top to bottom, each one when the previous one is ready.</p></div>
+        <div id="programs"></div>
+      </section>
+    </div>
+    <aside class="col side">
+      <section class="card" id="edit-card" hidden><h2 id="edit-title"></h2><div id="edit"></div></section>
+      <section class="card"><h2 data-i18n="add.title">Add program</h2><div id="add"></div></section>
+    </aside>
   </main>
 
   <!-- ============================================================ Pre-flight tab -->

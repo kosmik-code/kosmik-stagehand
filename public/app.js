@@ -1,5 +1,5 @@
 // Control page: polls /api/state and drives the API. No framework, no build step.
-import { t, initialLanguage, setLanguage, getLanguage } from "/i18n.js";
+import { t, initialLanguage, setLanguage, getLanguage, has } from "/i18n.js";
 
 const $ = (s, r = document) => r.querySelector(s);
 const SVG = "http://www.w3.org/2000/svg";
@@ -9,6 +9,7 @@ let updateSig = "";
 const UPDATE_DISMISS_KEY = "sh-update-dismissed";
 const TABS = ["status", "programs", "check", "settings"];
 let tab = "status";
+const enc = encodeURIComponent;
 
 export function h(tag, props = {}, ...kids) {
   const el = tag.startsWith("svg:") ? document.createElementNS(SVG, tag.slice(4)) : document.createElement(tag);
@@ -25,9 +26,10 @@ export function h(tag, props = {}, ...kids) {
 }
 
 class ApiError extends Error {
-  constructor(message, data) {
+  constructor(message, data, status) {
     super(message);
     this.data = data;
+    this.status = status;
   }
 }
 
@@ -38,7 +40,7 @@ export async function api(path, method = "GET", body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(data.errors?.join("; ") || data.error || `HTTP ${res.status}`, data);
+  if (!res.ok) throw new ApiError(data.errors?.join("; ") || data.error || `HTTP ${res.status}`, data, res.status);
   if (data.version) apply(data);
   return data;
 }
@@ -101,6 +103,7 @@ function setTab(next) {
     if (on) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
+  if (tab === "programs") loadPresets();
 }
 addEventListener("hashchange", () => setTab(location.hash.slice(1)));
 
@@ -124,6 +127,9 @@ function apply(state, force = false) {
   S = state;
   renderPill();
   renderUpdate(force);
+  renderPrograms(force);
+  renderSettings(force);
+  if (force) renderEdit();
 }
 
 function renderUpdate(force = false) {
@@ -163,6 +169,474 @@ function renderUpdate(force = false) {
       renderUpdate(true);
     } }),
   );
+}
+
+// ---------------------------------------------------------------- server errors
+
+/** "app:tool.wait.value: out_of_range" -> { field: "wait.value", code: "out_of_range" }. */
+function errorParts(err) {
+  const i = String(err).lastIndexOf(": ");
+  const where = i < 0 ? "" : err.slice(0, i);
+  const code = i < 0 ? String(err) : err.slice(i + 2);
+  return { field: where.replace(/^(app|profile):[^.]*\.?/, ""), code };
+}
+
+function errorMessage(err) {
+  const { field, code } = errorParts(err);
+  if (field && has(`err.${field}.${code}`)) return t(`err.${field}.${code}`);
+  return has(`err.${code}`) ? t(`err.${code}`) : String(err);
+}
+
+/** Server errors by form field; the ones no field shows go under "". */
+function errorsByField(errors, fields) {
+  const out = { "": [] };
+  for (const err of errors ?? []) {
+    const { field } = errorParts(err);
+    const key = fields.includes(field) ? field : "";
+    (out[key] ??= []).push(errorMessage(err));
+  }
+  return out;
+}
+
+function errorText(e) {
+  if (e?.data?.errors) return e.data.errors.map(errorMessage).join(" ");
+  if (e?.status === 404) return t("err.notFound");
+  return t("err.save", { reason: e?.message ?? "" });
+}
+
+const fail = (e) => {
+  toast(errorText(e), "bad");
+  if (S) apply(S, true);
+};
+
+// ---------------------------------------------------------------- form parts
+
+const getPath = (obj, path) => path.split(".").reduce((o, k) => o?.[k], obj);
+function setPath(obj, path, v) {
+  const keys = path.split(".");
+  const last = keys.pop();
+  keys.reduce((o, k) => o[k], obj)[last] = v;
+}
+const lines = (text) => text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+const whole = (v) => {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? Math.min(Math.max(n, 0), 99999) : 0;
+};
+/** Explorer's "Copy as path" adds quotes. */
+const unquote = (s) => String(s ?? "").trim().replace(/^"(.*)"$/, "$1").trim();
+
+function field(id, label, control, hint, errs) {
+  const msgs = errs?.[id] ?? [];
+  control.id ||= `f-${id.replace(/\./g, "-")}`;
+  return h("div", { class: `field${msgs.length ? " has-error" : ""}`, "data-field": id },
+    h("label", { for: control.id, text: label }),
+    control,
+    hint ? h("span", { class: "hint", text: hint }) : null,
+    ...msgs.map((m) => h("span", { class: "hint tone-bad", text: m })));
+}
+
+function checkField(label, checked, onchange, hint) {
+  return h("div", { class: "field" },
+    h("label", { class: "check" }, h("input", { type: "checkbox", checked, onchange: (e) => onchange(e.target.checked) }), label),
+    hint ? h("span", { class: "hint", text: hint }) : null);
+}
+
+function select(options, value, onchange) {
+  const el = h("select", { onchange: (e) => onchange(e.target.value) }, ...options.map(([v, text]) => h("option", { value: v, text })));
+  el.value = value;
+  return el;
+}
+
+function radios(name, label, options, value, onchange) {
+  return h("div", { class: "seg", role: "radiogroup", "aria-label": label }, ...options.map(([v, text]) =>
+    h("label", {}, h("input", { type: "radio", name, value: v, checked: v === value, onchange: () => onchange(v) }), text)));
+}
+
+function errorBox(msgs) {
+  return msgs?.length ? h("div", { class: "errors", role: "alert" }, ...msgs.map((m) => h("p", { class: "msg tone-bad", text: m }))) : null;
+}
+
+/** Rebuilds a box and puts the focus back on the control that had it (by data-key). */
+function rebuild(box, ...kids) {
+  const key = box.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  box.replaceChildren(...kids);
+  if (key) box.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
+}
+
+// ---------------------------------------------------------------- programs tab
+
+let presets = [];
+let programsSig = "";
+let profileMode = null; // null | "new" | "rename"
+let profileName = "";
+let profileErrors = [];
+/** { id (null = new), draft, errors } while a program is being edited. */
+let editing = null;
+
+async function loadPresets() {
+  try {
+    const list = await (await fetch("/api/presets")).json();
+    if (Array.isArray(list)) presets = list;
+    renderPrograms();
+  } catch {
+    // shown again on the next visit
+  }
+}
+
+const activeProfile = (cfg) => cfg.profiles.find((p) => p.id === cfg.active_profile) ?? cfg.profiles[0];
+
+function renderPrograms(force = false) {
+  const cfg = S?.config;
+  if (!cfg) return;
+  const sig = JSON.stringify([cfg.apps, cfg.profiles, cfg.active_profile, presets, profileMode, profileErrors, editing?.id, getLanguage()]);
+  if (sig === programsSig && !force) return;
+  // Nobody's typing is thrown away: the profile name box waits until it's closed.
+  if (profileMode && !force && $("#profiles").contains(document.activeElement)) return;
+  programsSig = sig;
+  renderProfiles(cfg);
+  renderAppList(cfg);
+  renderAdd();
+}
+
+function renderProfiles(cfg) {
+  const box = $("#profiles");
+  const active = activeProfile(cfg);
+  if (profileMode) {
+    const input = h("input", {
+      type: "text", id: "profile-name", maxlength: "60", value: profileName, placeholder: t("profiles.placeholder"),
+      oninput: (e) => (profileName = e.target.value),
+      onkeydown: (e) => {
+        if (e.key === "Enter") saveProfileName();
+        if (e.key === "Escape") closeProfileName();
+      },
+    });
+    const msgs = profileErrors.map(errorMessage);
+    rebuild(box,
+      h("div", { class: `field${msgs.length ? " has-error" : ""}` },
+        h("label", { for: "profile-name", text: t(profileMode === "new" ? "profiles.newLabel" : "profiles.renameLabel") }), input,
+        ...msgs.map((m) => h("span", { class: "hint tone-bad", text: m }))),
+      h("div", { class: "actions profile-actions" },
+        h("button", { type: "button", class: "primary", text: t(profileMode === "new" ? "profiles.create" : "common.save"), onclick: saveProfileName }),
+        h("button", { type: "button", text: t("common.cancel"), onclick: closeProfileName })));
+    if (!box.contains(document.activeElement)) input.focus();
+    return;
+  }
+  const sel = select(cfg.profiles.map((p) => [p.id, p.name]), active.id, async (id) => {
+    try {
+      await api("/api/profiles/active", "POST", { id });
+      toast(t("profiles.switched", { name: activeProfile(S.config).name }));
+    } catch (e) {
+      fail(e);
+    }
+  });
+  sel.id = "profile-select";
+  sel.dataset.key = "profile-select";
+  const only = cfg.profiles.length < 2;
+  rebuild(box,
+    h("div", { class: "profile-bar" },
+      h("div", { class: "field" }, h("label", { for: "profile-select", text: t("profiles.active") }), sel),
+      h("div", { class: "actions" },
+        h("button", { type: "button", "data-key": "p-new", text: t("profiles.new"), onclick: () => openProfileName("new", "") }),
+        h("button", { type: "button", "data-key": "p-rename", text: t("profiles.rename"), onclick: () => openProfileName("rename", active.name) }),
+        h("button", { type: "button", class: "danger", "data-key": "p-delete", text: t("profiles.delete"), disabled: only, title: only ? t("err.profiles.last_profile") : null, onclick: () => deleteProfile(active) }))),
+    h("p", { class: "hint", text: t("profiles.hint", { name: active.name, count: active.apps.length, total: cfg.apps.length }) }));
+}
+
+function openProfileName(mode, name) {
+  profileMode = mode;
+  profileName = name;
+  profileErrors = [];
+  renderPrograms(true);
+}
+
+function closeProfileName() {
+  profileMode = null;
+  profileErrors = [];
+  renderPrograms(true);
+  $("#profile-select")?.focus();
+}
+
+async function saveProfileName() {
+  const name = profileName.trim();
+  try {
+    if (profileMode === "new") {
+      const before = new Set(S.config.profiles.map((p) => p.id));
+      const s = await api("/api/profiles", "POST", { name });
+      const made = s.config.profiles.find((p) => !before.has(p.id));
+      if (made) await api("/api/profiles/active", "POST", { id: made.id });
+      toast(t("profiles.created", { name }));
+    } else {
+      await api(`/api/profiles/${enc(S.config.active_profile)}`, "PUT", { name });
+      toast(t("profiles.renamed"));
+    }
+    closeProfileName();
+  } catch (e) {
+    if (!e.data?.errors) return fail(e);
+    profileErrors = e.data.errors;
+    renderPrograms(true);
+  }
+}
+
+async function deleteProfile(p) {
+  if (!confirm(t("profiles.confirmDelete", { name: p.name }))) return;
+  try {
+    await api(`/api/profiles/${enc(p.id)}`, "DELETE");
+    toast(t("profiles.deleted", { name: activeProfile(S.config).name }));
+  } catch (e) {
+    fail(e);
+  }
+}
+
+function waitText(w) {
+  return t(`programs.wait.${w.kind}`, { value: w.value });
+}
+
+function renderAppList(cfg) {
+  const box = $("#programs");
+  const active = activeProfile(cfg);
+  if (!cfg.apps.length) return rebuild(box, h("p", { class: "empty", text: t("programs.empty") }));
+  const last = cfg.apps.length - 1;
+  rebuild(box,
+    h("p", { class: "hint rule", text: t("programs.boxes", { profile: active.name }) }),
+    h("ol", { class: "app-list" }, ...cfg.apps.map((a, i) =>
+      h("li", { class: `app-row${a.enabled ? "" : " is-off"}${editing?.id === a.id ? " is-editing" : ""}` },
+        h("input", { type: "checkbox", "data-key": `in:${a.id}`, checked: active.apps.includes(a.id), title: t("programs.inProfile", { name: a.name, profile: active.name }), "aria-label": t("programs.inProfile", { name: a.name, profile: active.name }), onchange: (e) => setMembership(a.id, e.target.checked) }),
+        h("div", { class: "app-main" },
+          h("strong", { class: "app-name" }, a.name, a.enabled ? null : h("span", { class: "badge", text: t("programs.off") })),
+          h("span", { class: "hint mono app-path", title: a.path || null, text: a.path || t("programs.noPath") }),
+          h("span", { class: "hint", text: waitText(a.wait) })),
+        h("label", { class: "check" }, h("input", { type: "checkbox", "data-key": `on:${a.id}`, checked: a.enabled, onchange: (e) => setEnabled(a, e.target.checked) }), t("programs.on")),
+        h("div", { class: "actions" },
+          h("button", { type: "button", class: "small", "data-key": `up:${a.id}`, text: "↑", title: t("programs.up"), "aria-label": t("programs.upAria", { name: a.name }), disabled: i === 0, onclick: () => moveApp(a, i - 1) }),
+          h("button", { type: "button", class: "small", "data-key": `down:${a.id}`, text: "↓", title: t("programs.down"), "aria-label": t("programs.downAria", { name: a.name }), disabled: i === last, onclick: () => moveApp(a, i + 1) }),
+          h("button", { type: "button", class: "small", "data-key": `edit:${a.id}`, text: t("programs.edit"), onclick: () => openEdit(a.id) }),
+          h("button", { type: "button", class: "small danger", "data-key": `del:${a.id}`, text: t("programs.delete"), onclick: () => deleteApp(a) }))))));
+}
+
+async function setMembership(id, on) {
+  const cfg = S.config;
+  const active = activeProfile(cfg);
+  const apps = cfg.apps.map((a) => a.id).filter((x) => (x === id ? on : active.apps.includes(x)));
+  try {
+    await api(`/api/profiles/${enc(active.id)}`, "PUT", { apps });
+  } catch (e) {
+    fail(e);
+  }
+}
+
+async function setEnabled(a, enabled) {
+  try {
+    await api(`/api/apps/${enc(a.id)}`, "PUT", { enabled });
+  } catch (e) {
+    fail(e);
+  }
+}
+
+async function moveApp(a, to) {
+  try {
+    await api(`/api/apps/${enc(a.id)}/move`, "POST", { to });
+  } catch (e) {
+    fail(e);
+  }
+}
+
+async function deleteApp(a) {
+  if (!confirm(t("programs.confirmDelete", { name: a.name }))) return;
+  try {
+    await api(`/api/apps/${enc(a.id)}`, "DELETE");
+    if (editing?.id === a.id) closeEdit();
+    toast(t("programs.deleted", { name: a.name }));
+  } catch (e) {
+    fail(e);
+  }
+}
+
+function renderAdd() {
+  rebuild($("#add"),
+    h("p", { class: "hint rule", text: t("add.hint") }),
+    ...presets.map((p) =>
+      h("div", { class: "preset-row" },
+        h("div", { class: "app-main" },
+          h("strong", { text: p.name }),
+          p.found_path
+            ? h("span", { class: "hint tone-ok app-path", title: p.found_path, text: t("add.found", { path: p.found_path }) })
+            : h("span", { class: "hint", text: t("add.notFound", { exe: p.exe }) })),
+        h("button", { type: "button", class: "small", "data-key": `add:${p.key}`, text: t("add.add"), "aria-label": t("add.addAria", { name: p.name }), onclick: () => addPreset(p) }))),
+    h("div", { class: "actions add-custom" }, h("button", { type: "button", "data-key": "add-custom", text: t("add.custom"), onclick: openNew })));
+}
+
+async function addPreset(p) {
+  const before = new Set(S.config.apps.map((a) => a.id));
+  try {
+    const s = await api("/api/apps", "POST", { preset: p.key });
+    const made = s.config.apps.find((a) => !before.has(a.id));
+    toast(t(made?.enabled ? "add.added" : "add.addedOff", { name: p.name }));
+    if (made) openEdit(made.id);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+const NEW_APP = {
+  name: "", path: "", cwd: "", args: [], window: "normal", enabled: true,
+  wait: { kind: "process", value: "", timeout_secs: 30 },
+  on_obs_close: "default", close_timeout_secs: 10, kill_if_stuck: false, restart_on_crash: false, open_url: "",
+};
+const APP_FIELDS = ["name", "path", "cwd", "args", "window", "enabled", "wait.kind", "wait.value", "wait.timeout_secs", "on_obs_close", "close_timeout_secs", "open_url"];
+
+function openEdit(id) {
+  const a = S.config.apps.find((x) => x.id === id);
+  if (!a) return;
+  editing = { id, name: a.name, draft: structuredClone(a), errors: [] };
+  renderEdit();
+  renderPrograms(true);
+  $("#edit-card").scrollIntoView({ block: "nearest" });
+  $("#f-name")?.focus();
+}
+
+function openNew() {
+  editing = { id: null, name: "", draft: structuredClone(NEW_APP), errors: [] };
+  renderEdit();
+  renderPrograms(true);
+  $("#edit-card").scrollIntoView({ block: "nearest" });
+  $("#f-name")?.focus();
+}
+
+function closeEdit() {
+  editing = null;
+  renderEdit();
+  renderPrograms(true);
+}
+
+/** The edit form is built from `editing.draft` (updated on every keystroke), never from the poll. */
+function renderEdit() {
+  const card = $("#edit-card");
+  card.hidden = !editing;
+  if (!editing) return $("#edit").replaceChildren();
+  const d = editing.draft;
+  $("#edit-title").textContent = editing.id ? t("edit.title", { name: editing.name }) : t("edit.newTitle");
+  const errs = errorsByField(editing.errors, APP_FIELDS);
+  const text = (path, opts = {}) => h("input", { type: "text", value: getPath(d, path), oninput: (e) => setPath(d, path, e.target.value), ...opts });
+  const number = (path, min, max) => h("input", { type: "number", min, max, step: "1", value: String(getPath(d, path)), oninput: (e) => setPath(d, path, whole(e.target.value)) });
+  const kind = select(["process", "port", "url", "delay"].map((k) => [k, t(`edit.wait.${k}`)]), d.wait.kind, (k) => {
+    d.wait.kind = k;
+    renderEdit();
+    $("#f-wait-kind")?.focus();
+  });
+  const onClose = select(["default", "leave", "close"].map((k) => [k, t(`edit.onClose.${k}`)]), d.on_obs_close, (v) => (d.on_obs_close = v));
+  const args = h("textarea", { rows: "3", spellcheck: "false", value: d.args.join("\n"), oninput: (e) => (d.args = lines(e.target.value)) });
+  $("#edit").replaceChildren(
+    h("form", { class: "stack", novalidate: true, onsubmit: (e) => {
+      e.preventDefault();
+      saveEdit();
+    } },
+      field("name", t("edit.name"), text("name", { maxlength: "60", autocomplete: "off" }), null, errs),
+      field("path", t("edit.path"), text("path", { class: "mono-input", spellcheck: "false", placeholder: "C:\\…\\program.exe" }), t("edit.pathHint"), errs),
+      checkField(t("edit.enabled"), d.enabled, (v) => (d.enabled = v), t("edit.enabledHint")),
+      field("cwd", t("edit.cwd"), text("cwd", { class: "mono-input", spellcheck: "false" }), t("edit.cwdHint"), errs),
+      field("args", t("edit.args"), args, t("edit.argsHint"), errs),
+      h("div", { class: "field" }, h("span", { class: "label", text: t("edit.window") }), radios("edit-window", t("edit.window"), [["normal", t("edit.window.normal")], ["minimized", t("edit.window.minimized")]], d.window, (v) => (d.window = v)),
+        ...(errs.window ?? []).map((m) => h("span", { class: "hint tone-bad", text: m }))),
+      h("h3", { text: t("edit.section.start") }),
+      field("wait.kind", t("edit.wait"), kind, t("edit.waitHint"), errs),
+      d.wait.kind === "process" ? null : field("wait.value", t(`edit.value.${d.wait.kind}`), text("wait.value", { class: "mono-input", spellcheck: "false", inputmode: d.wait.kind === "url" ? "url" : "numeric" }), t(`edit.valueHint.${d.wait.kind}`), errs),
+      field("wait.timeout_secs", t("edit.timeout"), number("wait.timeout_secs", 1, 600), t("edit.timeoutHint"), errs),
+      h("h3", { text: t("edit.section.close") }),
+      field("on_obs_close", t("edit.onClose"), onClose, null, errs),
+      field("close_timeout_secs", t("edit.closeTimeout"), number("close_timeout_secs", 1, 120), t("edit.closeTimeoutHint"), errs),
+      checkField(t("edit.kill"), d.kill_if_stuck, (v) => (d.kill_if_stuck = v), t("edit.killHint")),
+      checkField(t("edit.restart"), d.restart_on_crash, (v) => (d.restart_on_crash = v), t("edit.restartHint")),
+      h("h3", { text: t("edit.section.open") }),
+      field("open_url", t("edit.openUrl"), text("open_url", { class: "mono-input", spellcheck: "false", inputmode: "url", placeholder: "http://127.0.0.1:…" }), t("edit.openUrlHint"), errs),
+      errorBox(editing.errors.length ? [t("edit.errors"), ...errs[""]] : null),
+      h("div", { class: "actions" },
+        h("button", { type: "submit", class: "primary", text: t(editing.id ? "common.save" : "edit.create") }),
+        h("button", { type: "button", text: t("common.cancel"), onclick: closeEdit }))));
+}
+
+async function saveEdit() {
+  const d = editing.draft;
+  const body = { ...d, name: d.name.trim(), path: unquote(d.path), cwd: unquote(d.cwd), open_url: d.open_url.trim(), wait: { ...d.wait, value: d.wait.value.trim() } };
+  delete body.id;
+  try {
+    if (editing.id) await api(`/api/apps/${enc(editing.id)}`, "PUT", body);
+    else await api("/api/apps", "POST", body);
+    toast(t("edit.saved", { name: body.name }));
+    closeEdit();
+  } catch (e) {
+    if (!e.data?.errors) return fail(e);
+    editing.errors = e.data.errors;
+    renderEdit();
+    $("#edit .has-error input, #edit .has-error select, #edit .has-error textarea, #edit .errors")?.focus?.();
+  }
+}
+
+// ---------------------------------------------------------------- settings tab
+
+let settingsSig = "";
+/** { obs, preflight } once the user changed something and until it's saved or undone. */
+let settingsDraft = null;
+let settingsErrors = [];
+const SETTINGS_FIELDS = ["obs.path", "obs.args", "obs.on_close", "preflight.min_free_gb", "preflight.drive"];
+
+function renderSettings(force = false) {
+  const cfg = S?.config;
+  if (!cfg) return;
+  const sig = JSON.stringify([cfg.obs, cfg.preflight, settingsErrors, getLanguage()]);
+  if (!force && (sig === settingsSig || settingsDraft)) return;
+  settingsSig = sig;
+  const d = settingsDraft ?? { obs: structuredClone(cfg.obs), preflight: structuredClone(cfg.preflight) };
+  const errs = errorsByField(settingsErrors, SETTINGS_FIELDS);
+  const save = h("button", { type: "submit", class: "primary", text: t("common.save"), disabled: !settingsDraft });
+  const undo = h("button", { type: "button", text: t("settings.undo"), disabled: !settingsDraft, onclick: () => {
+    settingsDraft = null;
+    settingsErrors = [];
+    renderSettings(true);
+  } });
+  const touch = () => {
+    settingsDraft = d;
+    save.disabled = undo.disabled = false;
+  };
+  const set = (path, v) => {
+    setPath(d, path, v);
+    touch();
+  };
+  const text = (path, opts = {}) => h("input", { type: "text", value: getPath(d, path), oninput: (e) => set(path, e.target.value), ...opts });
+  const args = h("textarea", { rows: "2", spellcheck: "false", value: d.obs.args.join("\n"), oninput: (e) => set("obs.args", lines(e.target.value)) });
+  $("#settings").replaceChildren(
+    h("form", { class: "stack", novalidate: true, onsubmit: (e) => {
+      e.preventDefault();
+      saveSettings(d);
+    } },
+      h("h3", { text: "OBS" }),
+      field("obs.path", t("settings.obsPath"), text("obs.path", { class: "mono-input", spellcheck: "false", placeholder: "C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe" }), t("settings.obsPathHint"), errs),
+      field("obs.args", t("settings.obsArgs"), args, t("settings.obsArgsHint"), errs),
+      h("div", { class: "field", "data-field": "obs.on_close" },
+        h("span", { class: "label", text: t("settings.onClose") }),
+        radios("obs-on-close", t("settings.onClose"), ["leave", "close", "ask"].map((k) => [k, t(`settings.onClose.${k}`)]), d.obs.on_close, (v) => set("obs.on_close", v)),
+        h("span", { class: "hint", text: t("settings.onCloseHint") }),
+        ...(errs["obs.on_close"] ?? []).map((m) => h("span", { class: "hint tone-bad", text: m }))),
+      h("h3", { text: t("settings.preflight") }),
+      h("div", { class: "settings-pair" },
+        field("preflight.min_free_gb", t("settings.minFree"), h("input", { type: "number", min: "0", max: "10000", step: "1", value: String(d.preflight.min_free_gb), oninput: (e) => set("preflight.min_free_gb", whole(e.target.value)) }), t("settings.minFreeHint"), errs),
+        field("preflight.drive", t("settings.drive"), text("preflight.drive", { class: "mono-input", maxlength: "3", placeholder: "C:" }), t("settings.driveHint"), errs)),
+      errorBox(settingsErrors.length ? [t("edit.errors"), ...errs[""]] : null),
+      h("div", { class: "actions" }, save, undo)));
+}
+
+async function saveSettings(d) {
+  const body = { obs: { ...d.obs, path: unquote(d.obs.path) }, preflight: { ...d.preflight, drive: d.preflight.drive.trim() } };
+  try {
+    await api("/api/settings", "PUT", body);
+    settingsDraft = null;
+    settingsErrors = [];
+    renderSettings(true);
+    toast(t("settings.saved"));
+  } catch (e) {
+    if (!e.data?.errors) return fail(e);
+    settingsErrors = e.data.errors;
+    renderSettings(true);
+  }
 }
 
 async function poll() {
