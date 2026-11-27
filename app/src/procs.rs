@@ -92,6 +92,33 @@ fn image_path(pid: u32) -> Option<String> {
     }
 }
 
+/// The top-level windows of process `pid`, visible or not, with whether each is visible.
+fn top_windows(pid: u32) -> Vec<(windows_sys::Win32::Foundation::HWND, bool)> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+    struct Found {
+        pid: u32,
+        list: Vec<(HWND, bool)>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let found = unsafe { &mut *(lparam as *mut Found) };
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+        if owner == found.pid {
+            found.list.push((hwnd, unsafe { IsWindowVisible(hwnd) } != 0));
+        }
+        1
+    }
+    let mut found = Found { pid, list: Vec::new() };
+    unsafe { EnumWindows(Some(each), &mut found as *mut Found as LPARAM) };
+    found.list
+}
+
+#[cfg(test)]
+fn has_visible_window(pid: u32) -> bool {
+    top_windows(pid).iter().any(|(_, visible)| *visible)
+}
+
 /// "http://host:port/path": a GET, and any answer below 500 counts. "https://": only whether host:port
 /// takes a TCP connection (there is no TLS library here, and a listening server is what matters).
 async fn check_url(url: &str) -> bool {
@@ -204,11 +231,16 @@ impl Os for WinOs {
         Ok(pi.dwProcessId)
     }
 
-    /// Closing programs is T4; nothing calls this yet.
-    fn close_windows(&self, _pid: u32) -> u32 {
-        0
+    /// The polite close: WM_CLOSE (what the window's X does) to every top-level window of that process,
+    /// hidden ones too (tray programs keep only hidden windows). Posted, so a program asking "save
+    /// changes?" never blocks Stagehand.
+    fn close_windows(&self, pid: u32) -> u32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        top_windows(pid).into_iter().filter(|(hwnd, _)| unsafe { PostMessageW(*hwnd, WM_CLOSE, 0, 0) } != 0).count() as u32
     }
 
+    /// Force-ends the process. The engine calls it only for a program with kill_if_stuck, only for the
+    /// pid it tracks for it, and only after the polite close timed out.
     fn kill(&self, pid: u32) -> bool {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
@@ -250,6 +282,17 @@ pub mod fake {
         Fail(SpawnError),
     }
 
+    /// What a program does when it is asked to close (WM_CLOSE to its windows).
+    #[derive(Clone)]
+    pub enum Close {
+        /// Has one window and exits this long after the close.
+        ExitAfter(Duration),
+        /// Has one window and stays open (an unsaved-changes question, a hung program).
+        Ignore,
+        /// Has no top-level window, so nothing gets the close.
+        NoWindow,
+    }
+
     /// Runs once, right after the next process list is taken and before it is returned.
     pub type Hook = Box<dyn FnOnce() + Send>;
 
@@ -273,6 +316,13 @@ pub mod fake {
         spawned: Vec<Spawned>,
         ports: HashSet<u16>,
         urls: HashSet<String>,
+        /// How each program (by path) answers a close; unscripted ones exit 1 s after it.
+        on_close: HashMap<String, Close>,
+        /// Pids that exit at that time (they were asked to close).
+        exits: HashMap<u32, Instant>,
+        /// Every close_windows and kill call, in order.
+        closes: Vec<u32>,
+        kills: Vec<u32>,
     }
 
     pub struct FakeOs {
@@ -321,6 +371,22 @@ pub mod fake {
         pub fn count(&self, path: &str) -> usize {
             self.st().spawned.iter().filter(|s| s.path == path).count()
         }
+        /// How the program at `path` answers a close from now on.
+        pub fn on_close(&self, path: &str, c: Close) {
+            self.st().on_close.insert(path.to_string(), c);
+        }
+        /// The process ends by itself (a crash, or the user closing it): not a kill.
+        pub fn exit(&self, pid: u32) {
+            self.st().procs.retain(|(_, p)| p.pid != pid);
+        }
+        /// Pids close_windows was called for.
+        pub fn closes(&self) -> Vec<u32> {
+            self.st().closes.clone()
+        }
+        /// Pids kill was called for.
+        pub fn kills(&self) -> Vec<u32> {
+            self.st().kills.clone()
+        }
     }
 
     impl Os for FakeOs {
@@ -328,6 +394,11 @@ pub mod fake {
             let now = Instant::now();
             let (list, hook) = {
                 let mut st = self.st();
+                let gone: Vec<u32> = st.exits.iter().filter(|(_, at)| **at <= now).map(|(pid, _)| *pid).collect();
+                for pid in gone {
+                    st.exits.remove(&pid);
+                    st.procs.retain(|(_, p)| p.pid != pid);
+                }
                 let list = st.procs.iter().map(|(at, p)| if *at <= now { p.clone() } else { Proc { pid: p.pid, exe: String::new(), path: None } }).collect();
                 (list, st.after_list.take())
             };
@@ -354,12 +425,24 @@ pub mod fake {
             }
         }
 
-        fn close_windows(&self, _pid: u32) -> u32 {
-            0
+        fn close_windows(&self, pid: u32) -> u32 {
+            let mut st = self.st();
+            st.closes.push(pid);
+            let Some(p) = st.procs.iter().find(|(_, p)| p.pid == pid).map(|(_, p)| p.clone()) else { return 0 };
+            let how = st.on_close.iter().find(|(path, _)| p.path.as_deref() == Some(path.as_str()) || exe_of(path) == p.exe).map(|(_, c)| c.clone());
+            match how.unwrap_or(Close::ExitAfter(Duration::from_secs(1))) {
+                Close::ExitAfter(d) => {
+                    st.exits.entry(pid).or_insert(Instant::now() + d);
+                    1
+                }
+                Close::Ignore => 1,
+                Close::NoWindow => 0,
+            }
         }
 
         fn kill(&self, pid: u32) -> bool {
             let mut st = self.st();
+            st.kills.push(pid);
             let before = st.procs.len();
             st.procs.retain(|(_, p)| p.pid != pid);
             st.procs.len() < before
@@ -413,6 +496,42 @@ mod tests {
         assert!(p.path.is_some_and(|path| path.eq_ignore_ascii_case(ping)));
         assert_eq!(WinOs.spawn(r"C:\Windows\System32\no-such-program-sh.exe", "", &[], false), Err(SpawnError::NotFound));
         assert_eq!(WinOs.spawn(r"C:\No Such Folder SH\x.exe", "", &[], false), Err(SpawnError::NotFound));
+    }
+
+    /// A throwaway PowerShell window this test starts itself: the close must end it. Nothing else is
+    /// closed, and if it is still open the test kills that one process only.
+    #[test]
+    fn closes_a_harmless_window_politely() {
+        use std::os::windows::process::CommandExt;
+        use std::time::Instant;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args(["-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.Form]::new().ShowDialog()"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("powershell starts");
+        let pid = child.id();
+        let fail = |child: &mut std::process::Child, why: String| -> ! {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{why}");
+        };
+        let t0 = Instant::now();
+        while !has_visible_window(pid) {
+            if child.try_wait().ok().flatten().is_some() || t0.elapsed() > Duration::from_secs(30) {
+                fail(&mut child, format!("the test window never showed up ({:?})", t0.elapsed()));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let sent = WinOs.close_windows(pid);
+        let t1 = Instant::now();
+        while child.try_wait().ok().flatten().is_none() {
+            if t1.elapsed() > Duration::from_secs(10) {
+                fail(&mut child, format!("still open 10 s after the close ({sent} windows got it)"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(sent >= 1, "{sent}");
     }
 
     #[tokio::test]
