@@ -6,6 +6,11 @@
 .bar #obs { min-width: 0; flex: 0 1 auto; max-width: 320px; }
 .bar .k-menu { margin-left: auto; }
 .bar button { white-space: nowrap; flex: none; }
+/* Narrow windows: keep every tab label on one line; the strip wraps as a whole before a word breaks. */
+@media (max-width: 480px) {
+  .bar .tabs { flex-wrap: wrap; }
+  .bar .tabs a { flex: none; white-space: nowrap; padding: 5px 8px; }
+}
 
 .layout {
   display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr); gap: 18px; align-items: start;
