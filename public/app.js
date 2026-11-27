@@ -130,6 +130,7 @@ function apply(state, force = false) {
   renderBoard(force);
   renderPrograms(force);
   renderSettings(force);
+  renderCheck(force);
   if (force) renderEdit();
 }
 
@@ -818,6 +819,85 @@ async function saveEdit() {
     editing.errors = e.data.errors;
     renderEdit();
     $("#edit .has-error input, #edit .has-error select, #edit .has-error textarea, #edit .errors")?.focus?.();
+  }
+}
+
+// ---------------------------------------------------------------- pre-flight tab
+
+let checkSig = "";
+/** A run was asked for and its answer hasn't come yet. */
+let checking = false;
+const CHECK_TONE = { pass: "ok", warn: "warn", fail: "bad" };
+
+/** "Last checked 5 min ago". */
+function agoText(ms) {
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (s < 10) return t("check.ago.now");
+  if (s < 60) return t("check.ago.sec", { n: s });
+  const m = Math.floor(s / 60);
+  if (m < 60) return t("check.ago.min", { n: m });
+  return t("check.ago.hour", { h: Math.floor(m / 60), m: m % 60 });
+}
+
+/** 120.5 in the page's language ("120,5" in Spanish). */
+const gb = (n) => Number(n).toLocaleString(getLanguage(), { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+
+function renderCheck(force = false) {
+  if (!S) return;
+  const r = S.preflight;
+  const sig = JSON.stringify([r, checking, getLanguage()]);
+  if (sig === checkSig && !force) {
+    // Only the "Last checked … ago" text moves on.
+    const ago = $("#check-ago");
+    if (ago && r) ago.textContent = agoText(r.ran_at_ms);
+    return;
+  }
+  checkSig = sig;
+  const items = r?.items ?? [];
+  const look = items.filter((i) => i.status !== "pass").length;
+  const tone = !r ? null : items.some((i) => i.status === "fail") ? "bad" : look ? "warn" : "ok";
+  const summary = checking ? t("check.running") : !r ? t("check.never") : !look ? t("check.allGood") : t(look === 1 ? "check.lookOne" : "check.lookMany", { n: look });
+  rebuild($("#checks"),
+    h("p", { class: "hint rule", text: t("check.intro") }),
+    h("div", { class: "check-head" },
+      h("button", { type: "button", class: "primary", "data-key": "check-now", disabled: checking, "aria-busy": checking ? "true" : null, text: t(checking ? "check.running" : "check.now"), onclick: runCheck }),
+      h("div", { class: "check-summary", role: "status" },
+        h("p", { class: `msg check-total${tone && !checking ? ` tone-${tone}` : ""}`, text: summary }),
+        r ? h("p", { class: "hint", id: "check-ago", title: new Date(r.ran_at_ms).toLocaleTimeString(getLanguage()), text: agoText(r.ran_at_ms) }) : null)),
+    items.length ? h("ul", { class: "check-list" }, ...items.map(checkRow)) : null);
+}
+
+function checkRow(i) {
+  const d = i.detail ?? {};
+  const params = { name: d.name ?? "", drive: d.drive ?? "", port: d.port ?? "" };
+  const label = i.id === "programs" && d.name ? d.name : has(`check.item.${i.id}`) ? t(`check.item.${i.id}`) : i.id;
+  const reason = has(`check.reason.${i.reason}`) ? t(`check.reason.${i.reason}`, params) : i.reason;
+  const hint = i.status !== "pass" && has(`check.hint.${i.reason}`) ? t(`check.hint.${i.reason}`, params) : null;
+  const disk = i.id === "disk";
+  return h("li", { class: `check-row is-${i.status}` },
+    h("span", { class: `badge tone-${CHECK_TONE[i.status] ?? "warn"}`, text: t(`check.status.${i.status}`) }),
+    h("div", { class: "check-main" },
+      h("strong", { class: "check-name", text: label }),
+      h("p", { class: "msg", text: reason }),
+      disk && d.free_gb != null ? h("p", { class: "msg mono", text: t("check.disk", { drive: d.drive, free: gb(d.free_gb), min: d.min_free_gb }) }) : null,
+      disk && d.source && has(`check.source.${d.source}`) ? h("p", { class: "hint", text: t(`check.source.${d.source}`) }) : null,
+      hint ? h("p", { class: "hint check-hint", text: hint }) : null));
+}
+
+/** Runs the check (read-only on the server) and shows its answer. */
+async function runCheck() {
+  checking = true;
+  renderCheck(true);
+  try {
+    const result = await api("/api/preflight", "POST", {});
+    if (S) S.preflight = result;
+  } catch (e) {
+    toast(errorText(e), "bad");
+  } finally {
+    checking = false;
+    const lost = !document.activeElement || document.activeElement === document.body;
+    renderCheck(true);
+    if (lost) $("#checks [data-key='check-now']")?.focus();
   }
 }
 

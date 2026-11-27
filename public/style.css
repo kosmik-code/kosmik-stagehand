@@ -127,6 +127,24 @@ a.board-open:hover { background: color-mix(in srgb, var(--raised) 80%, var(--tex
   .board-actions { justify-content: flex-start; }
 }
 
+/* ---------- pre-flight: Check now, the summary, one row per item ---------- */
+.check-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.check-summary { display: grid; gap: 2px; min-width: 0; }
+.check-summary .hint { margin: 0; }
+.check-total { font-weight: 600; font-size: 15px; }
+.check-list { list-style: none; margin: 0; padding: 0; }
+.check-row { display: grid; grid-template-columns: 6.5em minmax(0, 1fr); align-items: start; gap: 4px 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.check-row:first-child { border-top: 0; }
+.check-row > .badge { justify-self: start; }
+.check-row.is-fail { padding-left: 10px; box-shadow: inset 3px 0 0 var(--bad); }
+.check-row.is-warn { padding-left: 10px; box-shadow: inset 3px 0 0 var(--warn); }
+.check-main { display: grid; gap: 2px; min-width: 0; }
+.check-main .hint { margin: 0; }
+.check-name { overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .check-row { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* ---------- narrow windows: one column; on Status the start card comes first ---------- */
 @media (max-width: 900px) {
   .layout { grid-template-columns: minmax(0, 1fr); }
