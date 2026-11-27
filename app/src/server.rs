@@ -1,5 +1,7 @@
 //! Local HTTP server for the control page. Loopback only; every request needs a local Host header and
 //! every change a same-origin Origin header, so other websites can neither read nor drive it.
+//! The one exception is the Stream Deck hooks (`/hook/<token>/<action>`): a Stream Deck sends no
+//! Origin, so there the secret token in the address is what lets a call through.
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -17,6 +19,17 @@ use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
 const MAX_JSON: usize = 256 * 1024;
+/// The hooks without an id; `restart/<app id>` and `profile/<profile id>` come after them.
+const HOOKS: [&str; 4] = ["start-everything", "start-programs", "stop-all", "preflight"];
+
+/// Equal secrets, in a time that doesn't depend on where they differ. An empty one never matches.
+fn same_secret(given: &str, secret: &str) -> bool {
+    let (a, b) = (given.as_bytes(), secret.as_bytes());
+    if a.len() != b.len() || b.is_empty() {
+        return false;
+    }
+    std::hint::black_box(a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y))) == 0
+}
 
 /// The control page: built into the program, or read from a folder while developing.
 pub enum PublicFiles {
@@ -136,6 +149,7 @@ struct AppState {
     public: PublicFiles,
     update: Mutex<Value>,
     installer: Mutex<Option<Installer>>,
+    port: u16,
     hosts: HashSet<String>,
     origins: HashSet<String>,
     hotkeys: Arc<crate::hotkeys::Hotkeys>,
@@ -176,6 +190,78 @@ impl AppState {
         self.ok(200)
     }
 
+    /// Runs the read-only pre-flight check and keeps its result ({ran_at_ms, items}) as state.preflight.
+    async fn preflight(&self) -> Value {
+        let result = crate::preflight::run(self.engine.os(), self.config.get().preflight, self.engine.profile_apps()).await;
+        *self.preflight.lock().unwrap_or_else(|e| e.into_inner()) = result.clone();
+        result
+    }
+
+    /// For the page's Stream Deck card: `{base, actions}`; a hook's address is base + action.
+    fn hooks_view(&self) -> Value {
+        let c = self.config.get();
+        let mut actions: Vec<String> = HOOKS.iter().map(|a| a.to_string()).collect();
+        actions.extend(c.apps.iter().map(|a| format!("restart/{}", a.id)));
+        actions.extend(c.profiles.iter().map(|p| format!("profile/{}", p.id)));
+        json!({ "base": format!("http://127.0.0.1:{}/hook/{}/", self.port, c.hooks_token), "actions": actions })
+    }
+
+    /// `/hook/<token>/<action>` (`rest` is what follows "/hook/"). A wrong or missing token, an unknown
+    /// action or another method is the same 404 as any unknown address, so nothing is given away. The
+    /// answer is small ({ok, action, ...}) or the engine's refusal; never the token, never the state.
+    async fn hook(&self, method: &Method, rest: &str) -> Res {
+        let not_found = || HttpError::new(404, "not found");
+        let (token, action) = rest.split_once('/').unwrap_or((rest, ""));
+        if !same_secret(token, &self.config.get().hooks_token) {
+            crate::log::line("hook refused: unknown address (an old or mistyped Stream Deck address?)");
+            return Err(not_found());
+        }
+        if method != Method::GET && method != Method::POST {
+            return Err(not_found());
+        }
+        let (name, id) = match action.split('/').collect::<Vec<_>>().as_slice() {
+            [a] if HOOKS.contains(a) => (*a, ""),
+            [a @ ("restart" | "profile"), id] if crate::config::is_slug(id) => (*a, *id),
+            _ => {
+                crate::log::line("hook refused: unknown action");
+                return Err(not_found());
+            }
+        };
+        let label = if id.is_empty() { name.to_string() } else { format!("{name}/{id}") };
+        crate::log::line(format!("hook {label}"));
+        let r = self.run_hook(name, id).await;
+        if let Err(e) = &r {
+            crate::log::line(format!("hook {label}: refused ({} {})", e.status, e.body["error"].as_str().unwrap_or("")));
+        }
+        r
+    }
+
+    async fn run_hook(&self, name: &str, id: &str) -> Res {
+        let mut answer = json!({ "ok": true, "action": name });
+        match name {
+            // A Stream Deck can't show a refusal: like the tray's, it is kept for the page.
+            "start-everything" => self.engine.start_everything_noted()?,
+            "start-programs" => self.engine.start_programs()?,
+            "stop-all" => answer["closing"] = json!(self.engine.stop_all()?),
+            "restart" => {
+                self.engine.restart_app(id)?;
+                answer["id"] = json!(id);
+            }
+            "profile" => {
+                self.config.update(|c| c.set_active(id))?;
+                answer["id"] = json!(id);
+            }
+            _ => {
+                let result = self.preflight().await;
+                let items = result["items"].as_array().cloned().unwrap_or_default();
+                for status in ["pass", "warn", "fail"] {
+                    answer[status] = json!(items.iter().filter(|i| i["status"] == status).count());
+                }
+            }
+        }
+        Ok(json_reply(200, &answer))
+    }
+
     async fn api(&self, method: &Method, path: &str, req: Request) -> Res {
         let segs: Vec<&str> = path.trim_start_matches("/api/").split('/').collect();
         let cfg = &self.config;
@@ -212,10 +298,18 @@ impl AppState {
             ("POST", ["start", "everything"]) => self.started(self.engine.start_everything()),
             ("POST", ["start", "programs"]) => self.started(self.engine.start_programs()),
             // Read-only: answers the result itself ({ran_at_ms, items}), also kept as state.preflight.
-            ("POST", ["preflight"]) => {
-                let result = crate::preflight::run(self.engine.os(), cfg.get().preflight, self.engine.profile_apps()).await;
-                *self.preflight.lock().unwrap_or_else(|e| e.into_inner()) = result.clone();
-                Ok(json_reply(200, &result))
+            ("POST", ["preflight"]) => Ok(json_reply(200, &self.preflight().await)),
+            // The hook addresses hold the secret token: only for the page (no CORS, so another site
+            // can't read the answer), never in the state.
+            ("GET", ["hooks"]) => Ok(json_reply(200, &self.hooks_view())),
+            ("POST", ["hooks", "token"]) => {
+                let token = crate::config::new_token();
+                cfg.update(|c| {
+                    c.hooks_token = token;
+                    Ok(())
+                })?;
+                crate::log::line("hooks: new addresses made; the old ones no longer work");
+                Ok(json_reply(200, &self.hooks_view()))
             }
             ("POST", ["apps", id, "move"]) => {
                 let body = read_json(req).await?;
@@ -317,13 +411,18 @@ async fn route(st: &AppState, req: Request) -> Res {
         return Err(HttpError::new(403, "forbidden host"));
     }
     let method = req.method().clone();
-    if method != Method::GET && method != Method::HEAD {
-        let origin = header_str(req.headers(), header::ORIGIN).unwrap_or_default();
-        if !st.origins.contains(&origin) {
+    let path = req.uri().path().to_string();
+    let origin = header_str(req.headers(), header::ORIGIN);
+    if path == "/hook" || path.starts_with("/hook/") {
+        // No Origin is fine (a Stream Deck sends none); another website's is not.
+        if origin.as_ref().is_some_and(|o| !st.origins.contains(o)) {
             return Err(HttpError::new(403, "forbidden origin"));
         }
+        return st.hook(&method, path.strip_prefix("/hook/").unwrap_or("")).await;
     }
-    let path = req.uri().path().to_string();
+    if method != Method::GET && method != Method::HEAD && !origin.is_some_and(|o| st.origins.contains(&o)) {
+        return Err(HttpError::new(403, "forbidden origin"));
+    }
     match (method.as_str(), path.as_str()) {
         ("POST", "/api/update/install") => {
             let installer = st.installer.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -408,7 +507,7 @@ pub async fn start_server(listener: TcpListener, opts: ServerOptions) -> std::io
     let port = listener.local_addr()?.port();
     let hosts: HashSet<String> = [format!("127.0.0.1:{port}"), format!("localhost:{port}")].into();
     let origins = hosts.iter().map(|h| format!("http://{h}")).collect();
-    let state = Arc::new(AppState { public: opts.public, update: Mutex::new(Value::Null), installer: Mutex::new(None), hosts, origins, hotkeys: opts.hotkeys, config: opts.config, engine: opts.engine, preflight: Mutex::new(Value::Null) });
+    let state = Arc::new(AppState { public: opts.public, update: Mutex::new(Value::Null), installer: Mutex::new(None), port, hosts, origins, hotkeys: opts.hotkeys, config: opts.config, engine: opts.engine, preflight: Mutex::new(Value::Null) });
     let app = axum::Router::new().fallback(handle).with_state(state.clone());
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -765,5 +864,307 @@ pub mod tests {
         let s = c.json(M::GET, "/api/state", None).await.1;
         assert_eq!(s["engine"]["apps"][0]["state"], "running");
         assert_eq!(c.fake.count(r"C:\T\tool.exe"), 3);
+    }
+
+    // ------------------------------------------------------------ hotkeys (T7)
+
+    #[tokio::test]
+    async fn hotkeys_show_their_defaults_and_the_page_sets_and_clears_them() {
+        let c = serve().await;
+        let hk = |s: &Value| s["hotkeys"].clone();
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        assert_eq!(hk(&s), json!([
+            { "id": "start_everything", "key": "Ctrl+Alt+Shift+S", "default": "Ctrl+Alt+Shift+S", "error": null },
+            { "id": "stop_all", "key": "", "default": "", "error": null },
+            { "id": "next_profile", "key": "", "default": "", "error": null },
+        ]));
+        let (status, s) = c.json(M::PUT, "/api/hotkeys", Some(json!({ "id": "stop_all", "key": "shift+alt+ctrl+x" }))).await;
+        assert_eq!((status, hk(&s)[1]["key"].as_str()), (200, Some("Ctrl+Alt+Shift+X")));
+        for (body, code) in [
+            (json!({ "id": "next_profile", "key": "Ctrl+Alt+Shift+X" }), "in_use_here"),
+            (json!({ "id": "next_profile", "key": "Shift+N" }), "needs_modifier"),
+            (json!({ "id": "next_profile", "key": "Ctrl+Space" }), "unsupported_key"),
+            (json!({ "id": "nope", "key": "Alt+1" }), "unknown_action"),
+        ] {
+            let (status, r) = c.json(M::PUT, "/api/hotkeys", Some(body.clone())).await;
+            assert_eq!((status, r["error"].as_str()), (400, Some(code)), "{body}");
+        }
+        let (status, s) = c.json(M::PUT, "/api/hotkeys", Some(json!({ "id": "start_everything", "key": "" }))).await;
+        assert_eq!((status, hk(&s)[0]["key"].as_str()), (200, Some("")), "off");
+        c.json(M::PUT, "/api/hotkeys", Some(json!({ "id": "next_profile", "key": "F13" }))).await;
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        let keys: Vec<String> = hk(&s).as_array().unwrap().iter().map(|k| k["key"].as_str().unwrap().to_string()).collect();
+        assert_eq!(keys, ["", "Ctrl+Alt+Shift+X", "F13"]);
+        // Kept after a restart; a change still needs the page's Origin.
+        let again = crate::hotkeys::Hotkeys::load(c.dir.path(), &crate::HOTKEYS);
+        assert_eq!((again.key("start_everything"), again.key("stop_all"), again.key("next_profile")), (String::new(), "Ctrl+Alt+Shift+X".into(), "F13".into()));
+        let r = c.http.put(format!("{}/api/hotkeys", c.url)).header("Content-Type", "application/json").body(r#"{"id":"stop_all","key":""}"#).send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert_eq!(c.srv.state.hotkeys.key("stop_all"), "Ctrl+Alt+Shift+X");
+    }
+
+    // ------------------------------------------------------------ Stream Deck hooks (T7)
+
+    const UNKNOWN: &str = r#"{"error":"not found"}"#;
+
+    impl Ctx {
+        fn token(&self) -> String {
+            serde_json::from_slice::<Value>(&self.disk()).unwrap()["hooks_token"].as_str().unwrap().to_string()
+        }
+        /// A call the way a Stream Deck makes it: no Origin header. Status, content type and body.
+        async fn bare(&self, method: M, p: &str) -> (u16, String, String) {
+            let r = self.http.request(method, format!("{}{p}", self.url)).send().await.unwrap();
+            let ct = r.headers().get("content-type").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+            (r.status().as_u16(), ct, r.text().await.unwrap())
+        }
+        /// A hook with the right token: status and answer.
+        async fn hook(&self, method: M, action: &str) -> (u16, Value) {
+            let (status, _, body) = self.bare(method, &format!("/hook/{}/{action}", self.token())).await;
+            assert!(!body.contains(&self.token()), "{action}: {body}");
+            (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+        }
+        fn quick_close(&self, exe: &str) {
+            self.fake.on_close(exe, crate::procs::fake::Close::ExitAfter(std::time::Duration::ZERO));
+        }
+    }
+
+    fn program(name: &str) -> Value {
+        json!({ "name": name, "path": format!(r"C:\T\{name}.exe"), "wait": { "kind": "process", "timeout_secs": 5 } })
+    }
+
+    #[tokio::test]
+    async fn every_hook_does_its_action_without_an_origin_header() {
+        let c = serve().await;
+        for name in ["one", "two"] {
+            c.ok(M::POST, "/api/apps", Some(program(name))).await;
+            c.quick_close(&format!(r"C:\T\{name}.exe"));
+        }
+        c.ok(M::POST, "/api/profiles", Some(json!({ "name": "Testing" }))).await;
+        c.ok(M::PUT, "/api/settings", Some(json!({ "obs": { "path": "" } }))).await;
+
+        assert_eq!(c.hook(M::GET, "start-programs").await, (200, json!({ "ok": true, "action": "start-programs" })));
+        c.engine.idle().await;
+        assert_eq!((c.fake.count(r"C:\T\one.exe"), c.fake.count(r"C:\T\two.exe")), (1, 1));
+        let pid = |s: &Value, i: usize| s["engine"]["apps"][i]["pid"].as_u64().unwrap() as u32;
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        let one = pid(&s, 0);
+
+        assert_eq!(c.hook(M::POST, "restart/one").await, (200, json!({ "ok": true, "action": "restart", "id": "one" })));
+        c.engine.idle().await;
+        assert_eq!(c.fake.closes(), [one]);
+        assert_eq!(c.fake.count(r"C:\T\one.exe"), 2);
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        let (one, two) = (pid(&s, 0), pid(&s, 1));
+
+        assert_eq!(c.hook(M::GET, "profile/testing").await, (200, json!({ "ok": true, "action": "profile", "id": "testing" })));
+        assert_eq!(c.config().await["active_profile"], "testing");
+        assert_eq!(serde_json::from_slice::<Value>(&c.disk()).unwrap()["active_profile"], "testing");
+
+        let (status, r) = c.hook(M::GET, "preflight").await;
+        assert_eq!((status, r["ok"].as_bool(), r["action"].as_str()), (200, Some(true), Some("preflight")), "{r}");
+        let items = c.json(M::GET, "/api/state", None).await.1["preflight"]["items"].as_array().unwrap().clone();
+        let n = |st: &str| items.iter().filter(|i| i["status"] == st).count();
+        assert_eq!((r["pass"].as_u64(), r["warn"].as_u64(), r["fail"].as_u64()), (Some(n("pass") as u64), Some(n("warn") as u64), Some(n("fail") as u64)));
+        assert_eq!(r.as_object().unwrap().len(), 5, "a small answer: {r}");
+
+        assert_eq!(c.hook(M::GET, "stop-all").await, (200, json!({ "ok": true, "action": "stop-all", "closing": ["two", "one"] })));
+        c.engine.idle().await;
+        assert_eq!(c.fake.closes()[1..], [two, one]);
+        assert!(c.fake.kills().is_empty());
+
+        // Start everything: a refusal answers like the page's button and is kept for the page.
+        let (status, r) = c.hook(M::GET, "start-everything").await;
+        assert_eq!((status, r), (400, json!({ "error": "invalid data", "errors": ["obs.path: required"] })));
+        assert_eq!(c.json(M::GET, "/api/state", None).await.1["engine"]["chain"]["message"], "obs_path_required");
+        c.ok(M::PUT, "/api/settings", Some(json!({ "obs": { "path": r"C:\OBS\obs64.exe" } }))).await;
+        assert_eq!(c.hook(M::POST, "start-everything").await, (200, json!({ "ok": true, "action": "start-everything" })));
+        c.engine.idle().await;
+        assert_eq!(c.fake.count(r"C:\OBS\obs64.exe"), 1);
+        assert_eq!(c.json(M::GET, "/api/state", None).await.1["obs"]["running"], true);
+
+        // Unknown ids: the same 404 as any unknown address, and nothing changes.
+        let disk = c.disk();
+        for action in ["restart/nope", "profile/nope"] {
+            let (status, ct, body) = c.bare(M::GET, &format!("/hook/{}/{action}", c.token())).await;
+            assert_eq!((status, ct.as_str(), body.as_str()), (404, "application/json; charset=utf-8", UNKNOWN), "{action}");
+        }
+        assert_eq!(c.disk(), disk);
+        assert_eq!(c.config().await["active_profile"], "testing");
+        // Restart of a program that isn't running: the engine's own answer.
+        let (status, r) = c.hook(M::GET, "restart/one").await;
+        assert_eq!((status, r), (409, json!({ "error": "not_running" })));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_missing_or_empty_token_is_404_like_any_unknown_address_and_does_nothing() {
+        let c = serve().await;
+        c.ok(M::POST, "/api/apps", Some(program("one"))).await;
+        c.ok(M::POST, "/api/profiles", Some(json!({ "name": "Testing" }))).await;
+        let unknown = c.bare(M::GET, "/api/nothing").await;
+        assert_eq!((unknown.0, unknown.2.as_str()), (404, UNKNOWN));
+        assert_eq!(c.bare(M::GET, "/nothing.js").await, unknown);
+        let token = c.token();
+        assert_eq!(token.len(), 32);
+        let mut flipped = token.clone().into_bytes();
+        flipped[31] = if flipped[31] == b'0' { b'1' } else { b'0' };
+        let flipped = String::from_utf8(flipped).unwrap();
+        let mut first = token.clone().into_bytes();
+        first[0] = if first[0] == b'a' { b'b' } else { b'a' };
+        let first = String::from_utf8(first).unwrap();
+        let (disk, spawned) = (c.disk(), c.fake.spawned().len());
+        let paths = [
+            format!("/hook/{flipped}/start-programs"),
+            format!("/hook/{first}/stop-all"),
+            format!("/hook/{}/start-programs", token.to_uppercase()),
+            format!("/hook/{}/start-programs", &token[..31]),
+            format!("/hook/{token}0/start-programs"),
+            format!("/hook/{flipped}/profile/testing"),
+            "/hook/start-programs".into(),
+            "/hook//start-programs".into(),
+            "/hook/".into(),
+            "/hook".into(),
+            format!("/hook/{token}"),
+            format!("/hook/{token}/"),
+            format!("/hook/{token}/explode"),
+            format!("/hook/{token}/restart"),
+            format!("/hook/{token}/restart/"),
+            format!("/hook/{token}/profile/"),
+            format!("/hook/{token}/start-programs/"),
+            format!("/hook/{token}/start-programs/now"),
+            format!("/hook/{token}/Start-Programs"),
+        ];
+        for p in &paths {
+            for m in [M::GET, M::POST] {
+                assert_eq!(c.bare(m.clone(), p).await, unknown, "{m} {p}");
+            }
+        }
+        for m in [M::PUT, M::DELETE] {
+            assert_eq!(c.bare(m.clone(), &format!("/hook/{token}/start-programs")).await, unknown, "{m}");
+        }
+        c.engine.idle().await;
+        assert_eq!(c.fake.spawned().len(), spawned, "nothing started");
+        assert!(c.fake.closes().is_empty() && c.fake.kills().is_empty(), "nothing closed");
+        assert_eq!(c.disk(), disk, "config unchanged");
+        assert_eq!(c.config().await["active_profile"], "stream", "profile/testing with a wrong token switched nothing");
+    }
+
+    #[tokio::test]
+    async fn hooks_keep_the_host_guard_and_api_changes_still_need_the_origin() {
+        let c = serve().await;
+        c.ok(M::POST, "/api/apps", Some(program("one"))).await;
+        let token = c.token();
+        let p = format!("/hook/{token}/start-programs");
+        assert_eq!(raw_status(c.port, "evil.example", &p).await, 403);
+        assert_eq!(raw_status(c.port, &format!("evil.example:{}", c.port), &p).await, 403);
+        // Another website's page can't drive it either, even with the address.
+        let r = c.http.post(format!("{}{p}", c.url)).header("Origin", "http://evil.example").send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert!(c.fake.spawned().is_empty());
+        // The page's own API still needs its Origin for changes.
+        for (m, api) in [(M::POST, "/api/start/programs"), (M::POST, "/api/hooks/token"), (M::POST, "/api/profiles/active")] {
+            assert_eq!(c.bare(m.clone(), api).await.0, 403, "{m} {api}");
+        }
+        assert!(c.fake.spawned().is_empty());
+        assert_eq!(c.token(), token);
+        // A raw request with only a local Host, as a Stream Deck sends it.
+        assert_eq!(raw_status(c.port, &format!("127.0.0.1:{}", c.port), &p).await, 200);
+        c.engine.idle().await;
+        assert_eq!(c.fake.count(r"C:\T\one.exe"), 1);
+    }
+
+    #[tokio::test]
+    async fn hook_answers_the_state_and_the_log_never_hold_the_token() {
+        let c = serve().await;
+        c.ok(M::POST, "/api/apps", Some(program("one"))).await;
+        c.quick_close(r"C:\T\one.exe");
+        let token = c.token();
+        let wrong = format!("{}ffff", &token[..28]);
+        let log = c.dir.path().join("hooks-test.log");
+        crate::log::to_file(&log);
+        let mut seen = Vec::new();
+        for action in ["start-programs", "stop-all", "restart/nope", "profile/nope", "preflight", "explode"] {
+            seen.push(c.bare(M::GET, &format!("/hook/{token}/{action}")).await.2);
+            c.engine.idle().await;
+        }
+        seen.push(c.bare(M::GET, &format!("/hook/{wrong}/stop-all")).await.2);
+        seen.push(c.call(M::GET, "/api/state", None).send().await.unwrap().text().await.unwrap());
+        let logged = std::fs::read_to_string(&log).unwrap();
+        // Let go of the file so the test folder can be removed.
+        crate::log::to_file(std::path::Path::new("NUL"));
+        assert!(logged.contains("hook start-programs") && logged.contains("hook stop-all"), "each call is logged: {logged}");
+        for text in seen.iter().chain([&logged]) {
+            assert!(!text.contains(&token) && !text.contains(&wrong), "{text}");
+            assert!(!text.contains("/hook/"), "no address: {text}");
+            assert!(!text.contains("hooks_token"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_reads_and_renews_the_hook_addresses() {
+        let c = serve().await;
+        c.ok(M::POST, "/api/apps", Some(program("one"))).await;
+        let old = c.token();
+        let (status, h) = c.json(M::GET, "/api/hooks", None).await;
+        assert_eq!(status, 200);
+        assert_eq!(h, json!({
+            "base": format!("http://127.0.0.1:{}/hook/{old}/", c.port),
+            "actions": ["start-everything", "start-programs", "stop-all", "preflight", "restart/one", "profile/stream"],
+        }));
+        let (status, h) = c.json(M::POST, "/api/hooks/token", None).await;
+        assert_eq!(status, 200, "{h}");
+        let new = c.token();
+        assert_ne!(new, old);
+        assert!(new.len() == 32 && new.bytes().all(|b| b.is_ascii_hexdigit()), "{new}");
+        assert_eq!(h["base"], format!("http://127.0.0.1:{}/hook/{new}/", c.port));
+        assert_eq!(h["actions"][4], "restart/one");
+        assert_eq!(c.json(M::GET, "/api/hooks", None).await.1["base"], h["base"]);
+        // The old addresses stop working at once; the new ones work.
+        assert_eq!(c.bare(M::GET, &format!("/hook/{old}/start-programs")).await.2, UNKNOWN);
+        assert!(c.fake.spawned().is_empty());
+        assert_eq!(c.hook(M::GET, "start-programs").await.0, 200);
+        c.engine.idle().await;
+        assert_eq!(c.fake.count(r"C:\T\one.exe"), 1);
+        let state = c.call(M::GET, "/api/state", None).send().await.unwrap().text().await.unwrap();
+        assert!(!state.contains(&new) && !state.contains(&old) && !state.contains("hooks_token"));
+        // The rest of the config is untouched.
+        assert_eq!(c.config().await["apps"][0]["id"], "one");
+    }
+
+    #[tokio::test]
+    async fn the_stop_all_hook_closes_only_launched_programs_last_first_and_waits_its_turn() {
+        let c = serve().await;
+        assert_eq!(c.hook(M::GET, "stop-all").await, (200, json!({ "ok": true, "action": "stop-all", "closing": [] })), "nothing launched");
+        for name in ["a", "b", "c"] {
+            c.ok(M::POST, "/api/apps", Some(program(name))).await;
+        }
+        // c stays open after the close and has no kill_if_stuck; a closes at once; b was already running.
+        c.ok(M::PUT, "/api/apps/c", Some(json!({ "close_timeout_secs": 1 }))).await;
+        c.fake.on_close(r"C:\T\c.exe", crate::procs::fake::Close::Ignore);
+        c.quick_close(r"C:\T\a.exe");
+        let b = c.fake.add("b.exe", Some(r"C:\T\b.exe"));
+        c.hook(M::GET, "start-programs").await;
+        c.engine.idle().await;
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        let apps = s["engine"]["apps"].as_array().unwrap().clone();
+        assert_eq!(apps[1]["state"], "skipped");
+        let (a, cc) = (apps[0]["pid"].as_u64().unwrap() as u32, apps[2]["pid"].as_u64().unwrap() as u32);
+        assert_eq!(c.hook(M::GET, "stop-all").await, (200, json!({ "ok": true, "action": "stop-all", "closing": ["c", "a"] })));
+        for action in ["stop-all", "start-programs", "restart/a"] {
+            assert_eq!(c.hook(M::GET, action).await, (409, json!({ "error": "programs are being closed" })), "{action}");
+        }
+        c.engine.idle().await;
+        assert_eq!(c.fake.closes(), [cc, a]);
+        assert!(c.fake.kills().is_empty(), "no kill without kill_if_stuck");
+        let s = c.json(M::GET, "/api/state", None).await.1;
+        let st = |i: usize| (s["engine"]["apps"][i]["state"].as_str().unwrap().to_string(), s["engine"]["apps"][i]["message"].clone());
+        assert_eq!((st(0), st(1), st(2)), (("stopped".into(), Value::Null), ("skipped".into(), json!("already_running")), ("running".into(), json!("still_open"))));
+        use crate::procs::Os as _;
+        assert!(c.fake.processes().iter().any(|p| p.pid == b));
+        // During a start: busy.
+        c.ok(M::POST, "/api/apps", Some(json!({ "name": "slow", "path": r"C:\T\slow.exe", "enabled": true, "wait": { "kind": "delay", "value": "3" } }))).await;
+        c.ok(M::POST, "/api/apps/slow/start", None).await;
+        assert_eq!(c.hook(M::GET, "stop-all").await, (409, json!({ "error": "a start is already running" })));
+        c.engine.idle().await;
+        assert_eq!(c.fake.closes(), [cc, a]);
     }
 }

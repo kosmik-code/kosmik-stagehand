@@ -20,8 +20,12 @@ pub static PUBLIC: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../public");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Kosmik Voice uses 7429 and Kosmik Layouts 7430.
 pub const DEFAULT_PORT: u16 = 7431;
-/// What the global hotkeys can do, with their out-of-the-box keys (changeable on the page).
-pub static HOTKEYS: [hotkeys::Action; 0] = [];
+/// What the global hotkeys can do, with their out-of-the-box keys (changeable on the page; "" = off).
+pub static HOTKEYS: [hotkeys::Action; 3] = [
+    hotkeys::Action { id: "start_everything", default: "Ctrl+Alt+Shift+S" },
+    hotkeys::Action { id: "stop_all", default: "" },
+    hotkeys::Action { id: "next_profile", default: "" },
+];
 
 pub struct Options {
     pub port: u16,

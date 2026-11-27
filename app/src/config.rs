@@ -146,7 +146,8 @@ pub enum ChangeError {
     Io(String),
 }
 
-fn is_slug(s: &str) -> bool {
+/// Lowercase letters, digits and dashes, 40 at most: every app and profile id.
+pub fn is_slug(s: &str) -> bool {
     s.len() <= 40
         && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -233,10 +234,15 @@ fn check_app(errs: &mut Vec<String>, a: &App) {
     check_name(errs, &at, &a.name);
 }
 
+/// A new secret for the hook addresses: a random UUID v4 as 32 hex digits.
+pub fn new_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
 impl ConfigData {
     /// The out-of-the-box setup, with a new hooks token.
     pub fn fresh() -> Self {
-        ConfigData { hooks_token: uuid::Uuid::new_v4().simple().to_string(), ..ConfigData::default() }
+        ConfigData { hooks_token: new_token(), ..ConfigData::default() }
     }
 
     /// Every problem, as "<where>: <code>"; empty = fine.
@@ -424,6 +430,17 @@ impl Config {
         v
     }
 
+    /// Makes the profile after the active one active (after the last one, the first), and saves.
+    /// The id of the one now active.
+    pub fn next_profile(&self) -> Result<String, ChangeError> {
+        self.update(|c| {
+            let at = c.profiles.iter().position(|p| p.id == c.active_profile).unwrap_or(0);
+            let next = c.profiles.get((at + 1) % c.profiles.len().max(1)).map(|p| p.id.clone()).ok_or(ChangeError::NotFound("profile"))?;
+            c.set_active(&next)?;
+            Ok(next)
+        })
+    }
+
     /// Bumped after every saved change.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.revision.subscribe()
@@ -523,6 +540,23 @@ mod tests {
             assert_eq!(c.get(), before, "{want}");
             assert_eq!(*rev.borrow(), 1, "{want}");
         }
+    }
+
+    #[test]
+    fn next_profile_goes_round_and_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config::load(dir.path());
+        assert_eq!(c.next_profile(), Ok("stream".to_string()), "one profile: it stays");
+        c.update(|d| Ok((d.add_profile("Recording only"), d.add_profile("Testing")))).unwrap();
+        let rev = c.subscribe();
+        let seen: Vec<String> = (0..4).map(|_| c.next_profile().unwrap()).collect();
+        assert_eq!(seen, ["recording-only", "testing", "stream", "recording-only"]);
+        assert_eq!(c.get().active_profile, "recording-only");
+        assert!(rev.has_changed().unwrap());
+        let saved: ConfigData = serde_json::from_str(&std::fs::read_to_string(dir.path().join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved.active_profile, "recording-only");
+        let token = c.get().hooks_token;
+        assert_eq!(saved.hooks_token, token, "the hooks token is kept");
     }
 
     #[test]

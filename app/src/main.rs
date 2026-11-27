@@ -118,8 +118,27 @@ fn watch_hotkeys(app: AppHandle, hk: Arc<Hotkeys>, bound: Bound) {
     });
 }
 
-/// What a hotkey does.
-fn run_hotkey(_app: &App, _action: &str) {}
+/// What a hotkey does (the ids are lib.rs HOTKEYS). Nothing opens: the streamer may be in a game.
+fn run_hotkey(app: &App, action: &str) {
+    match action {
+        // Same as the tray item: a refusal is kept in chain.message for the page's Status tab.
+        "start_everything" => {
+            if let Err(e) = app.engine.start_everything_noted() {
+                log::line(format!("Start everything from a hotkey: {e:?}"));
+            }
+        }
+        "stop_all" => {
+            if let Err(e) = app.engine.stop_all() {
+                log::line(format!("Stop all from a hotkey: {e:?}"));
+            }
+        }
+        "next_profile" => match app.config.next_profile() {
+            Ok(id) => log::line(format!("hotkey: profile {id} is active now")),
+            Err(e) => log::line(format!("hotkey: the next profile could not be made active: {e:?}")),
+        },
+        _ => {}
+    }
+}
 
 fn message_box(msg: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
