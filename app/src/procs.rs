@@ -379,6 +379,13 @@ pub mod fake {
         pub fn exit(&self, pid: u32) {
             self.st().procs.retain(|(_, p)| p.pid != pid);
         }
+        /// Process `pid` ends and Windows hands its number to a new process at once (pid reuse).
+        pub fn reuse(&self, pid: u32, exe: &str, path: Option<&str>) {
+            let mut st = self.st();
+            st.procs.retain(|(_, p)| p.pid != pid);
+            st.exits.remove(&pid);
+            st.procs.push((Instant::now(), Proc { pid, exe: exe.to_string(), path: path.map(String::from) }));
+        }
         /// Pids close_windows was called for.
         pub fn closes(&self) -> Vec<u32> {
             self.st().closes.clone()

@@ -245,7 +245,8 @@ impl Engine {
         let mut maybe_gone = Vec::new();
         {
             let mut i = self.lock();
-            for (id, r) in i.runs.iter_mut() {
+            let Inner { runs, launched, .. } = &mut *i;
+            for (id, r) in runs.iter_mut() {
                 let watched = matches!(r.state, "running" | "skipped") || (r.state == "failed" && r.pid.is_some());
                 if !watched || r.seq >= ticket || alive(r.pid) {
                     continue;
@@ -254,6 +255,11 @@ impl Engine {
                 if let Some(p) = app.and_then(|a| procs.iter().find(|p| is_program(p, &a.path))) {
                     log(format!("{id}: now pid {}", p.pid));
                     r.pid = Some(p.pid);
+                    // Another process than the one Stagehand started: adopted, never Stagehand's to
+                    // close on OBS closing or to restart after a crash.
+                    if launched.remove(id) {
+                        log(format!("{id}: pid {} is not the copy Stagehand started; it counts as adopted", p.pid));
+                    }
                     continue;
                 }
                 maybe_gone.push((id.clone(), app.map(|a| a.wait.clone())));
@@ -412,10 +418,16 @@ impl Engine {
                         log("OBS opened again: the rest are left open");
                         break;
                     }
+                    // Checked now, not when the list was made: a copy the user started since is not
+                    // Stagehand's to close.
+                    if !i.launched.contains(&id) {
+                        log(format!("{id}: not the copy Stagehand started anymore; left open"));
+                        continue;
+                    }
                     i.mark_closing(&id)
                 };
                 if let Some(pid) = pid {
-                    e.close_pid(&app, pid).await;
+                    e.close_pid(&app, pid, session, true).await;
                 }
             }
             e.end();
@@ -425,7 +437,10 @@ impl Engine {
     /// The polite close of one program already marked closing: WM_CLOSE, then up to its close timeout
     /// for `pid` to exit. Still open: killed only with kill_if_stuck, else left running ("still_open",
     /// or "no_window" when it had no window to ask). Returns its new state.
-    async fn close_pid(&self, app: &App, pid: u32) -> &'static str {
+    /// `session`: the OBS session the close began in; `obs_close`: it is closing because OBS closed.
+    /// Right before a kill it looks again: no kill when OBS opened again (a new session, or for an
+    /// OBS-close OBS running again), nor when `pid` no longer runs this program (a reused pid).
+    async fn close_pid(&self, app: &App, pid: u32, session: u64, obs_close: bool) -> &'static str {
         let id = app.id.as_str();
         let alive = || self.os.processes().iter().any(|p| p.pid == pid);
         let windows = if alive() { self.os.close_windows(pid) } else { 0 };
@@ -452,7 +467,21 @@ impl Engine {
             return "running";
         }
         // Only the pid Stagehand tracks for this program, still marked closing by this close.
-        let ours = self.lock().runs.get(id).is_some_and(|r| r.state == "closing" && r.pid == Some(pid));
+        let (ours, same_session) = {
+            let i = self.lock();
+            (i.runs.get(id).is_some_and(|r| r.state == "closing" && r.pid == Some(pid)), i.session == session)
+        };
+        let procs = self.os.processes();
+        if ours && (!same_session || (obs_close && procs.iter().any(is_obs))) {
+            log(format!("{id}: still open after {} s; OBS opened again, so it is not force-closed and stays running", app.close_timeout_secs));
+            self.set(id, "running", Some(pid), Some(why));
+            return "running";
+        }
+        if ours && !procs.iter().any(|p| p.pid == pid && is_program(p, &app.path)) {
+            log(format!("{id}: pid {pid} no longer runs {}; not force-closed", app.path));
+            self.set(id, "stopped", None, None);
+            return "stopped";
+        }
         if ours && self.os.kill(pid) {
             log(format!("{id}: still open after {} s; force-closed pid {pid} (kill_if_stuck is on)", app.close_timeout_secs));
             self.set(id, "stopped", None, Some("killed"));
@@ -468,7 +497,8 @@ impl Engine {
     }
 
     /// Takes the slot to close `id` by hand and marks it closing. Busy, then nothing to close.
-    fn take_for_close(&self, id: &str, why: &str) -> Result<u32, StartError> {
+    /// Its tracked pid and the OBS session.
+    fn take_for_close(&self, id: &str, why: &str) -> Result<(u32, u64), StartError> {
         let mut i = self.lock();
         if let Some(e) = i.busy_err() {
             log(format!("{why}: ignored, {}", if i.closing { "programs are being closed" } else { "a start is running" }));
@@ -476,19 +506,20 @@ impl Engine {
         }
         let Some(pid) = i.mark_closing(id) else { return Err(StartError::NotRunning) };
         i.take_close_slot();
+        let session = i.session;
         drop(i);
         log(format!("{why}: closing it"));
-        Ok(pid)
+        Ok((pid, session))
     }
 
     /// Closes one program politely, by hand: any program with a live tracked pid, adopted ones too.
     /// Unknown id 404, busy 409, nothing to close 409 "not_running".
     pub fn close_app(self: &Arc<Self>, id: &str) -> Result<(), StartError> {
         let app = self.app(id)?;
-        let pid = self.take_for_close(id, &format!("Close {id}"))?;
+        let (pid, session) = self.take_for_close(id, &format!("Close {id}"))?;
         let e = self.clone();
         self.rt.spawn(async move {
-            e.close_pid(&app, pid).await;
+            e.close_pid(&app, pid, session, false).await;
             e.end();
         });
         Ok(())
@@ -497,10 +528,10 @@ impl Engine {
     /// Closes one program politely, then starts it again once it is gone (same rules as Close).
     pub fn restart_app(self: &Arc<Self>, id: &str) -> Result<(), StartError> {
         let app = self.app(id)?;
-        let pid = self.take_for_close(id, &format!("Restart {id}"))?;
+        let (pid, session) = self.take_for_close(id, &format!("Restart {id}"))?;
         let e = self.clone();
         self.rt.spawn(async move {
-            if e.close_pid(&app, pid).await == "stopped" {
+            if e.close_pid(&app, pid, session, false).await == "stopped" {
                 e.lock().take_slot(Some(&app.id), false);
                 log(format!("{}: closed; starting it again", app.id));
                 e.launch(&app).await;
@@ -1615,5 +1646,95 @@ mod tests {
         assert_eq!(t.os.closes(), [k, x]);
         assert_eq!(t.os.kills(), [k]);
         assert!(t.alive(k2) && t.alive(x2) && t.alive(obs));
+    }
+
+    // ------------------------------------------------------------ T4b
+
+    // B1 / S4, L12
+    #[tokio::test(start_paused = true)]
+    async fn t4b_b1_a_stale_close_answer_never_closes_an_adopted_copy() {
+        let t = setup(vec![with("a", |a| (a.kill_if_stuck, a.close_timeout_secs) = (true, 3))]);
+        t.on_obs_close("ask");
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        t.close_obs(obs).await;
+        assert_eq!(t.e.prompt_view()["ids"], json!(["a"]));
+        t.e.close_app("a").unwrap();
+        t.e.idle().await;
+        let mine = t.os.add("a.exe", Some(&path("a")));
+        t.os.on_close(&path("a"), Close::Ignore);
+        t.e.start_app("a").unwrap();
+        t.e.idle().await;
+        assert_eq!(t.state("a"), ("skipped".into(), json!("already_running")));
+        let n = t.os.closes().len();
+        let _ = t.e.answer_close(Some(true));
+        t.e.idle().await;
+        assert_eq!(t.os.closes().len(), n);
+        assert!(t.os.kills().is_empty() && t.alive(mine));
+    }
+
+    // A1 / S4, S6
+    #[tokio::test(start_paused = true)]
+    async fn t4b_a1_obs_close_never_closes_a_second_copy_inherited_after_ours_exits() {
+        let t = setup(vec![with("a", |a| (a.kill_if_stuck, a.close_timeout_secs) = (true, 3))]);
+        t.on_obs_close("close");
+        t.os.on_close(&path("a"), Close::Ignore);
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        let own = pid_of(&t, "a");
+        let user = t.os.add("a.exe", Some(&path("a")));
+        t.os.exit(own);
+        t.e.tick().await;
+        assert_eq!((t.state("a").0.as_str(), pid_of(&t, "a")), ("running", user), "status follows the new pid");
+        t.close_obs(obs).await;
+        assert!(!t.os.closes().contains(&user));
+        assert!(t.os.kills().is_empty() && t.alive(user));
+    }
+
+    // A2 / S4, S6: OBS opens again while a stuck program waits out its close timeout.
+    #[tokio::test(start_paused = true)]
+    async fn t4b_a2_no_kill_when_obs_opens_again_during_the_close() {
+        for watcher_saw_it in [false, true] {
+            let t = setup(vec![with("a", |a| (a.kill_if_stuck, a.close_timeout_secs) = (true, 5))]);
+            t.on_obs_close("close");
+            t.os.on_close(&path("a"), Close::Ignore);
+            t.e.tick().await;
+            let obs = t.open_obs().await;
+            let a = pid_of(&t, "a");
+            t.os.exit(obs);
+            t.e.tick().await;
+            sleep(Duration::from_millis(1500)).await;
+            assert_eq!(t.state("a").0, "closing", "{watcher_saw_it}");
+            t.os.add("obs64.exe", Some(OBS));
+            if watcher_saw_it {
+                t.e.tick().await;
+            }
+            t.e.idle().await;
+            assert_eq!(t.os.closes(), [a], "{watcher_saw_it}");
+            assert!(t.os.kills().is_empty() && t.alive(a), "{watcher_saw_it}");
+            if !watcher_saw_it {
+                assert_eq!(t.state("a"), ("running".into(), json!("still_open")));
+                assert_eq!(pid_of(&t, "a"), a);
+            }
+        }
+    }
+
+    // A3 / S6: the tracked pid is reused by another program before the kill.
+    #[tokio::test(start_paused = true)]
+    async fn t4b_a3_no_kill_when_the_pid_now_runs_another_program() {
+        for other_path in [Some(r"C:\Other\other.exe"), None] {
+            let t = setup(vec![with("k", |a| (a.kill_if_stuck, a.close_timeout_secs) = (true, 3))]);
+            t.os.on_close(&path("k"), Close::Ignore);
+            t.e.start_app("k").unwrap();
+            t.e.idle().await;
+            let k = pid_of(&t, "k");
+            t.e.close_app("k").unwrap();
+            sleep(Duration::from_millis(1500)).await;
+            t.os.reuse(k, "other.exe", other_path);
+            t.e.idle().await;
+            assert_eq!(t.os.closes(), [k], "{other_path:?}");
+            assert!(t.os.kills().is_empty() && t.alive(k), "{other_path:?}");
+            assert_eq!(t.state("k"), ("stopped".into(), Value::Null), "{other_path:?}");
+        }
     }
 }
