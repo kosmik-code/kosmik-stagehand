@@ -9,7 +9,7 @@ mod updates;
 use kosmik_stagehand::hotkeys::{self, Hotkeys};
 use kosmik_stagehand::{App, Options, StartError, log, start};
 use std::sync::{Arc, Mutex};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent};
 use tauri_plugin_autostart::ManagerExt;
@@ -21,6 +21,7 @@ use tauri_plugin_opener::OpenerExt;
 struct Text {
     open: &'static str,
     start_all: &'static str,
+    profiles: &'static str,
     autostart: &'static str,
     quit: &'static str,
     update: &'static str,
@@ -41,6 +42,7 @@ fn text() -> Text {
         Text {
             open: "Abrir Kosmik Stagehand",
             start_all: "Arrancar todo",
+            profiles: "Elegir perfil",
             autostart: "Iniciar con Windows",
             quit: "Salir",
             update: "Instalar la actualización {version}",
@@ -53,6 +55,7 @@ fn text() -> Text {
         Text {
             open: "Open Kosmik Stagehand",
             start_all: "Start everything",
+            profiles: "Choose profile",
             autostart: "Start with Windows",
             quit: "Quit",
             update: "Install update {version}",
@@ -137,6 +140,42 @@ fn run_hotkey(app: &App, action: &str) {
             Err(e) => log::line(format!("hotkey: the next profile could not be made active: {e:?}")),
         },
         _ => {}
+    }
+}
+
+/// Fills the tray's "Choose profile" menu with the profiles, ticking the active one, and keeps it in
+/// step with the page (both write the same config.json).
+fn watch_profiles(engine: Arc<kosmik_stagehand::engine::Engine>, sub: Submenu<tauri::Wry>) {
+    show_profiles(&engine, &sub);
+    let mut rev = engine.config().subscribe();
+    tauri::async_runtime::spawn(async move {
+        while rev.changed().await.is_ok() {
+            rev.borrow_and_update();
+            show_profiles(&engine, &sub);
+        }
+    });
+}
+
+fn show_profiles(engine: &Arc<kosmik_stagehand::engine::Engine>, sub: &Submenu<tauri::Wry>) {
+    let app = sub.app_handle();
+    let show = || -> tauri::Result<()> {
+        for item in sub.items()? {
+            sub.remove(&item)?;
+        }
+        let c = engine.config().get();
+        if c.profiles.is_empty() {
+            sub.append(&MenuItem::with_id(app, "no-profiles", "-", false, None::<&str>)?)?;
+        }
+        for p in &c.profiles {
+            // Windows menus treat "&" as a shortcut marker; "&&" shows one.
+            let label = p.name.replace('&', "&&");
+            let item = CheckMenuItem::with_id(app, format!("profile:{}", p.id), label, true, p.id == c.active_profile, None::<&str>)?;
+            sub.append(&item)?;
+        }
+        Ok(())
+    };
+    if let Err(e) = show() {
+        log::line(format!("tray profiles: {e}"));
     }
 }
 
@@ -232,11 +271,12 @@ fn main() {
             }
             let _ = std::fs::write(&marker, "");
             let open = MenuItem::with_id(app, "open", t.open, true, None::<&str>)?;
+            let profiles = Submenu::with_id(app, "profiles", t.profiles, true)?;
             let start_all = MenuItem::with_id(app, "start-all", t.start_all, true, None::<&str>)?;
             let auto = CheckMenuItem::with_id(app, "autostart", t.autostart, true, launcher.is_enabled().unwrap_or(false), None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", t.quit, true, None::<&str>)?;
             let sep = || PredefinedMenuItem::separator(app);
-            let menu = Menu::with_items(app, &[&open, &start_all, &sep()?, &auto, &quit])?;
+            let menu = Menu::with_items(app, &[&open, &start_all, &sep()?, &profiles, &sep()?, &auto, &quit])?;
             // An "Install update" line joins the top of this menu when there is one.
             let updates = updates::Updates::new(
                 app.handle().clone(),
@@ -251,6 +291,7 @@ fn main() {
             // Restarted by an update: the page that started it is still open and reloads by itself.
             let updated = std::fs::remove_file(started.data_dir.join(updates::UPDATED_FLAG)).is_ok();
 
+            let menu_engine = started.engine.clone();
             let bound: Bound = Arc::new(Mutex::new(Vec::new()));
             let b = bound.clone();
             let hotkeys = started.hotkeys.clone();
@@ -271,6 +312,7 @@ fn main() {
                     .build(),
             )?;
             watch_hotkeys(app.handle().clone(), hotkeys, bound);
+            watch_profiles(menu_engine.clone(), profiles.clone());
 
             TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().cloned().ok_or("no app icon")?)
@@ -283,6 +325,13 @@ fn main() {
                     }
                 })
                 .on_menu_event(move |app, event| match event.id().as_ref() {
+                    id if id.starts_with("profile:") => {
+                        let wanted = id["profile:".len()..].to_string();
+                        let cfg = menu_engine.config();
+                        if let Err(e) = cfg.update(|c| c.set_active(&wanted)) {
+                            log::line(format!("profile {wanted}: {e:?}"));
+                        }
+                    }
                     "open" => open_page(app),
                     // OBS first, then the programs. A refusal (one already running, no OBS program, OBS
                     // couldn't be started) is kept for the page's Status tab, and the page opens to show it.

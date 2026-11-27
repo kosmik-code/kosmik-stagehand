@@ -11,7 +11,7 @@ You open OBS, and Stagehand starts the rest: Streamer.bot, Speaker.bot, StreamLi
 - **A real status board.** See what's running, for how long, and what went wrong, with Start, Restart and Close for each program.
 - **A pre-flight check** before you go live: OBS, its WebSocket server, Discord, free disk space, internet, and your programs.
 - **What happens when OBS closes is your choice:** leave everything open, close what Stagehand opened, or ask.
-- **Profiles** for different setups (streaming, recording only, testing), and **Stream Deck hooks and hotkeys** so one button does it.
+- **Profiles** for different setups (streaming, recording only, testing), switchable from the page, the tray or a hotkey, and **Stream Deck hooks** so one button does it.
 - **Same looks and languages as the other Kosmik apps**: Spanish or English, and Studio, Daylight or Pixel.
 
 The page is in Spanish or English and comes in three looks, shared with [Kosmik Voice](https://github.com/kosmik-code/kosmik-voice) and [Kosmik Layouts](https://github.com/kosmik-code/kosmik-layouts).
@@ -33,7 +33,7 @@ Prefer running it from the source code with Rust? See [Run from source](#run-fro
 
 ## Set it up
 
-1. **Add your programs.** On the **Programs** tab, press **Add program** and pick a preset (Streamer.bot, Speaker.bot, Kosmik Voice, Kosmik Layouts, StreamLinkr) or add your own. Stagehand fills in the file if it can find it; otherwise choose it yourself.
+1. **Add your programs.** On the **Programs** tab, press **Add program** and pick a preset (Streamer.bot, Speaker.bot, Kosmik Voice, Kosmik Layouts, StreamLinkr) or add your own. For the programs it can find in their usual place (the three Kosmik apps and StreamLinkr), the file is already filled in; Streamer.bot and Speaker.bot are portable, so choose the file yourself.
 2. **Say when each one is ready.** For every program, choose what to wait for:
    - **The process is up** (the usual choice)
    - **A port answers** (for example Streamer.bot's WebSocket port)
@@ -89,6 +89,7 @@ Data lives in `%APPDATA%\Kosmik Stagehand`:
 - `config.json`: your programs, profiles, the OBS setting, the pre-flight minimum. Written atomically; a file that can't be read is moved aside as `config.broken-<milliseconds>.json` and Stagehand starts with the defaults.
 - `hotkeys.json`: your hotkeys.
 - `kosmik-stagehand.log`: what happened, replaced on each start. No secrets are written to it.
+- `app-first-run.done` and `updated.flag`: small markers, one for the first run and one for "just updated, don't open another tab". Both harmless.
 
 ### The local server
 

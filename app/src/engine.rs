@@ -213,6 +213,11 @@ impl Engine {
         *self.notifier.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
+    /// The saved setup (programs, profiles, hooks token), for the tray and the page.
+    pub fn config(&self) -> Arc<Config> {
+        self.config.clone()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
