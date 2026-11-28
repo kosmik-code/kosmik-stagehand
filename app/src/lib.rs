@@ -2,6 +2,7 @@
 //! control page. The tray app (main.rs) is a thin shell around `start`.
 
 pub mod config;
+pub mod elevated;
 pub mod engine;
 pub mod hotkeys;
 pub mod log;
@@ -90,7 +91,7 @@ pub async fn start(opts: Options) -> Result<App, StartError> {
     })?;
     let hotkeys = hotkeys::Hotkeys::load(&opts.data_dir, &HOTKEYS);
     let config = config::Config::load(&opts.data_dir);
-    let engine = engine::Engine::new(Arc::new(procs::WinOs), config.clone(), std::time::Duration::from_secs(1));
+    let engine = engine::Engine::new(Arc::new(procs::WinOs::default()), config.clone(), std::time::Duration::from_secs(1));
     engine.watch();
     let public = match opts.public_dir {
         Some(dir) => server::PublicFiles::Disk(dir),

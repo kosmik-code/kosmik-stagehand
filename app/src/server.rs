@@ -290,6 +290,14 @@ impl AppState {
             ("DELETE", ["apps", id]) => self.changed(cfg.update(|c| c.remove_app(id))),
             ("POST", ["apps", id, "start"]) => self.started(self.engine.start_app(id)),
             ("POST", ["apps", id, "close"]) => self.started(self.engine.close_app(id)),
+            ("POST", ["apps", id, "force-close"]) => {
+                let body = read_json(req).await?;
+                let pid = body["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+                let Some((pid, since_ms)) = pid.zip(body["since_ms"].as_u64()) else {
+                    return Err(invalid("force_close: invalid_type".into()));
+                };
+                self.started(self.engine.force_close_app(id, pid, since_ms))
+            }
             ("POST", ["apps", id, "restart"]) => self.started(self.engine.restart_app(id)),
             ("POST", ["close", "answer"]) => {
                 let body = read_json(req).await?;
@@ -375,6 +383,7 @@ impl From<StartError> for HttpError {
             StartError::Invalid(error) => invalid(error),
             StartError::Closing => HttpError::new(409, "programs are being closed"),
             StartError::NotRunning => HttpError::new(409, "not_running"),
+            StartError::ForceUnavailable => HttpError::new(409, "force_unavailable"),
             StartError::NoPrompt => HttpError::new(409, "no close question is open"),
         }
     }
@@ -864,6 +873,27 @@ pub mod tests {
         let s = c.json(M::GET, "/api/state", None).await.1;
         assert_eq!(s["engine"]["apps"][0]["state"], "running");
         assert_eq!(c.fake.count(r"C:\T\tool.exe"), 3);
+    }
+
+    #[tokio::test]
+    async fn force_close_checks_the_run_from_the_status_board() {
+        let c = serve().await;
+        let url = "/api/apps/tool/force-close";
+        c.ok(M::POST, "/api/apps", Some(custom("tool"))).await;
+        c.fake.on_close(r"C:\Tools\tool.exe", crate::procs::fake::Close::NoWindow);
+        c.ok(M::POST, "/api/apps/tool/start", None).await;
+        c.engine.idle().await;
+        c.ok(M::POST, "/api/apps/tool/close", None).await;
+        c.engine.idle().await;
+
+        let query = c.json(M::GET, "/api/state", None).await.1;
+        let run = &query["engine"]["apps"][0];
+        assert_eq!(run["message"], "no_window");
+        assert_eq!(c.json(M::POST, url, Some(json!({ "pid": run["pid"] }))).await.0, 400);
+        assert_eq!(c.json(M::POST, url, Some(json!({ "pid": run["pid"], "since_ms": 0 }))).await, (409, json!({ "error": "force_unavailable" })));
+        c.ok(M::POST, url, Some(json!({ "pid": run["pid"], "since_ms": run["since_ms"] }))).await;
+        c.engine.idle().await;
+        assert_eq!(c.engine.view()["apps"][0]["message"], "killed");
     }
 
     // ------------------------------------------------------------ hotkeys (T7)

@@ -274,7 +274,8 @@ let starterSig = "";
 let boardSig = "";
 const RUN_TONE = { running: "ok", skipped: "ok", starting: "warn", closing: "warn", failed: "bad" };
 // A close that didn't end the program (or had to force it) is worth a look.
-const MSG_TONE = { still_open: "warn", no_window: "warn", killed: "warn" };
+const FORCE_CLOSE_MESSAGES = new Set(["still_open", "no_window", "force_failed"]);
+const MSG_TONE = { still_open: "warn", no_window: "warn", force_failed: "warn", close_access_denied: "warn", killed: "warn" };
 const CLOSING_ERR = "programs are being closed";
 /** States with a pid Stagehand may close (the server's rule for Close and Restart). */
 const CLOSABLE = new Set(["running", "skipped", "failed"]);
@@ -298,9 +299,11 @@ function rebuildBoard(box, ...kids) {
   const active = document.activeElement;
   const key = box.contains(active) ? active.dataset.key : !active || active === document.body ? pendingFocus : null;
   box.replaceChildren(...kids.filter((k) => k != null && k !== false));
-  const el = key ? box.querySelector(`[data-key="${CSS.escape(key)}"]`) : null;
+  const fallback = key?.replace(/^(close|force-close|configure):/, "launch:");
+  const el = key ? box.querySelector(`[data-key="${CSS.escape(key)}"]`)
+    ?? box.querySelector(`[data-key="${CSS.escape(fallback)}"]`) : null;
   if (!el) return;
-  if (el.disabled) pendingFocus = key;
+  if (el.disabled) pendingFocus = el.dataset.key;
   else {
     el.focus();
     if (pendingFocus === key) pendingFocus = null;
@@ -334,7 +337,7 @@ function renderStarter(cfg, eng, force) {
   const step = eng.chain.step;
   const closing = busy && !eng.chain.running;
   const note = closing ? t("status.closing")
-    : !busy ? t("status.hint", { profile: active.name })
+    : !busy ? null
     : step === "obs" ? t("status.waitObs")
     : step ? t("status.starting", { name: name(step) }) : t("status.busy");
   const why = eng.chain.message;
@@ -351,13 +354,14 @@ function renderStarter(cfg, eng, force) {
             h("button", { type: "button", class: "primary", "data-key": "close-yes", text: t("close.yes"), onclick: () => answerClose(true) }),
             h("button", { type: "button", "data-key": "close-no", text: t("close.no"), onclick: () => answerClose(false) })))
       : null,
-    cfg.profiles.length > 1
-      ? h("div", { class: "field" }, h("label", { for: "board-profile", text: t("profiles.active") }), sel)
-      : null,
-    h("div", { class: "actions" },
-      h("button", { type: "button", class: "primary", "data-key": "start-all", disabled: locked, text: t("status.startAll"), onclick: () => start("/api/start/everything", "start-all") }),
-      h("button", { type: "button", "data-key": "start-programs", disabled: locked, text: t("status.startPrograms"), onclick: () => start("/api/start/programs", "start-programs") })),
-    h("p", { class: "hint", role: "status", text: note }),
+    h("div", { class: "starter-controls" },
+      cfg.profiles.length > 1
+        ? h("div", { class: "field" }, h("label", { for: "board-profile", text: t("profiles.active") }), sel)
+        : h("div", { class: "field" }, h("span", { class: "label", text: t("profiles.active") }), h("strong", { text: active.name })),
+      h("div", { class: "actions" },
+        h("button", { type: "button", class: "primary", "data-key": "start-all", disabled: locked, text: t("status.startAll"), onclick: () => start("/api/start/everything", "start-all") }),
+        h("button", { type: "button", "data-key": "start-programs", disabled: locked, text: t("status.startPrograms"), onclick: () => start("/api/start/programs", "start-programs") }))),
+    note ? h("p", { class: "hint", role: "status", text: note }) : null,
     why ? h("p", { class: "msg tone-bad chain-msg", role: "alert", text: has(`chain.msg.${why}`) ? t(`chain.msg.${why}`) : why }) : null);
 }
 
@@ -386,7 +390,7 @@ function renderRows(cfg, eng, force) {
   const busy = boardBusy(eng);
   const locked = busy || acting;
   const { active, main, others } = boardLists(cfg, eng);
-  const rowSig = (r) => [r.app.id, r.app.name, r.app.enabled, r.app.open_url, r.inProfile, r.run.state, r.run.pid != null, r.run.since_ms, r.run.message];
+  const rowSig = (r) => [r.app.id, r.app.name, r.app.enabled, r.app.open_url, r.inProfile, r.run.state, r.run.pid, r.run.since_ms, r.run.message];
   const sig = JSON.stringify([main.map(rowSig), others.map(rowSig), locked, active.name, cfg.apps.length, getLanguage()]);
   if (sig === boardSig && !force) return;
   boardSig = sig;
@@ -409,12 +413,14 @@ function renderRows(cfg, eng, force) {
 function boardRow({ app: a, run: r, inProfile }, locked, profile) {
   const id = a.id;
   const closable = r.pid != null && CLOSABLE.has(r.state);
+  const launch = closable || r.state === "closing" ? "restart" : "start";
+  const canForce = r.pid != null && r.state === "running" && FORCE_CLOSE_MESSAGES.has(r.message);
   const tone = RUN_TONE[r.state];
   const msg = r.message ? (has(`run.msg.${r.message}`) ? t(`run.msg.${r.message}`) : r.message) : null;
   const msgTone = r.state === "failed" ? " tone-bad" : MSG_TONE[r.message] ? ` tone-${MSG_TONE[r.message]}` : "";
   const tag = !inProfile ? t("board.notInProfile", { profile }) : !a.enabled ? t("programs.off") : null;
-  const button = (kind, enabled) => h("button", {
-    type: "button", class: "small", "data-key": `${kind}:${id}`, disabled: locked || !enabled,
+  const button = (kind, key, enabled) => h("button", {
+    type: "button", class: "small", "data-key": `${key}:${id}`, disabled: locked || !enabled,
     text: t(`board.${kind}`), "aria-label": t(`board.${kind}Aria`, { name: a.name }),
     onclick: () => appAction(a, kind),
   });
@@ -431,9 +437,12 @@ function boardRow({ app: a, run: r, inProfile }, locked, profile) {
         : null),
     msg ? h("p", { class: `hint board-msg${msgTone}`, text: msg }) : null,
     h("div", { class: "actions board-actions" },
-      button("start", !NO_START.has(r.state)),
-      button("restart", closable),
-      button("close", closable),
+      button(launch, "launch", launch === "restart" ? closable : !NO_START.has(r.state)),
+      closable || r.state === "closing" ? button("close", "close", closable) : null,
+      canForce ? h("button", { type: "button", class: "small danger", "data-key": `force-close:${id}`, disabled: locked,
+        text: t("board.forceClose"), "aria-label": t("board.forceCloseAria", { name: a.name }), onclick: () => forceClose(a, r) }) : null,
+      r.message === "needs_admin" ? h("button", { type: "button", class: "small", "data-key": `configure:${id}`,
+        text: t("board.configure"), onclick: (e) => openEdit(id, e.currentTarget) }) : null,
       url ? h("a", { class: "framed board-open", href: url, target: "_blank", rel: "noopener noreferrer", "data-key": `open:${id}`, text: t("board.open"), "aria-label": t("board.openAria", { name: a.name }) }) : null));
 }
 
@@ -485,6 +494,7 @@ function actionError(e, name) {
     if (why === CLOSING_ERR) return t("status.closingErr");
     if (why === "a start is already running") return t("status.busyErr");
     if (why === "not_running") return t("board.notRunning", { name });
+    if (why === "force_unavailable") return t("board.forceUnavailable", { name });
     return why || errorText(e);
   }
   const noPath = (e?.data?.errors ?? []).some((x) => {
@@ -502,7 +512,14 @@ function start(path, key) {
 const DONE = { start: "status.starting", restart: "board.did.restart", close: "board.did.close" };
 
 function appAction(a, kind) {
-  return act(`${kind}:${a.id}`, () => api(`/api/apps/${enc(a.id)}/${kind}`, "POST", {}), t(DONE[kind], { name: a.name }), a.name);
+  const key = kind === "close" ? "close" : "launch";
+  return act(`${key}:${a.id}`, () => api(`/api/apps/${enc(a.id)}/${kind}`, "POST", {}), t(DONE[kind], { name: a.name }), a.name);
+}
+
+function forceClose(a, r) {
+  if (!confirm(t("board.confirmForceClose", { name: a.name }))) return;
+  return act(`force-close:${a.id}`, () => api(`/api/apps/${enc(a.id)}/force-close`, "POST", { pid: r.pid, since_ms: r.since_ms }),
+    t("board.did.close", { name: a.name }), a.name);
 }
 
 /** The answer to "OBS closed: close the programs Stagehand opened?". */
@@ -526,12 +543,28 @@ let profileName = "";
 let profileErrors = [];
 /** { id (null = new), draft, errors } while a program is being edited. */
 let editing = null;
+const programDialog = $("#program-dialog");
+let dialogTrigger = null;
+let savingProgram = false;
+
+$("#add-program").addEventListener("click", (e) => {
+  if (!S) return;
+  showProgramDialog(e.currentTarget);
+  void loadPresets();
+});
+$("#close-program-dialog").addEventListener("click", closeEdit);
+programDialog.addEventListener("cancel", (e) => {
+  e.preventDefault();
+  closeEdit();
+});
 
 async function loadPresets() {
   try {
     const list = await (await fetch("/api/presets")).json();
-    if (Array.isArray(list)) presets = list;
-    renderPrograms();
+    if (Array.isArray(list)) {
+      presets = list;
+      if (programDialog.open && !editing) renderEdit();
+    }
   } catch {
     // shown again on the next visit
   }
@@ -542,14 +575,13 @@ const activeProfile = (cfg) => cfg.profiles.find((p) => p.id === cfg.active_prof
 function renderPrograms(force = false) {
   const cfg = S?.config;
   if (!cfg) return;
-  const sig = JSON.stringify([cfg.apps, cfg.profiles, cfg.active_profile, presets, profileMode, profileErrors, editing?.id, getLanguage()]);
+  const sig = JSON.stringify([cfg.apps, cfg.profiles, cfg.active_profile, profileMode, profileErrors, getLanguage()]);
   if (sig === programsSig && !force) return;
   // Nobody's typing is thrown away: the profile name box waits until it's closed.
   if (profileMode && !force && $("#profiles").contains(document.activeElement)) return;
   programsSig = sig;
   renderProfiles(cfg);
   renderAppList(cfg);
-  renderAdd();
 }
 
 function renderProfiles(cfg) {
@@ -651,9 +683,9 @@ function renderAppList(cfg) {
   if (!cfg.apps.length) return rebuild(box, h("p", { class: "empty", text: t("programs.empty") }));
   const last = cfg.apps.length - 1;
   rebuild(box,
-    h("p", { class: "hint rule", text: t("programs.boxes", { profile: active.name }) }),
+    h("p", { class: "hint rule", text: t("programs.order") + " " + t("programs.boxes", { profile: active.name }) }),
     h("ol", { class: "app-list" }, ...cfg.apps.map((a, i) =>
-      h("li", { class: `app-row${a.enabled ? "" : " is-off"}${editing?.id === a.id ? " is-editing" : ""}` },
+      h("li", { class: `app-row${a.enabled ? "" : " is-off"}` },
         h("input", { type: "checkbox", "data-key": `in:${a.id}`, checked: active.apps.includes(a.id), title: t("programs.inProfile", { name: a.name, profile: active.name }), "aria-label": t("programs.inProfile", { name: a.name, profile: active.name }), onchange: (e) => setMembership(a.id, e.target.checked) }),
         h("div", { class: "app-main" },
           h("strong", { class: "app-name" }, a.name, a.enabled ? null : h("span", { class: "badge", text: t("programs.off") })),
@@ -663,7 +695,7 @@ function renderAppList(cfg) {
         h("div", { class: "actions" },
           h("button", { type: "button", class: "small", "data-key": `up:${a.id}`, text: "↑", title: t("programs.up"), "aria-label": t("programs.upAria", { name: a.name }), disabled: i === 0, onclick: () => moveApp(a, i - 1) }),
           h("button", { type: "button", class: "small", "data-key": `down:${a.id}`, text: "↓", title: t("programs.down"), "aria-label": t("programs.downAria", { name: a.name }), disabled: i === last, onclick: () => moveApp(a, i + 1) }),
-          h("button", { type: "button", class: "small", "data-key": `edit:${a.id}`, text: t("programs.edit"), onclick: () => openEdit(a.id) }),
+          h("button", { type: "button", class: "small", "data-key": `edit:${a.id}`, text: t("programs.edit"), onclick: (e) => openEdit(a.id, e.currentTarget) }),
           h("button", { type: "button", class: "small danger", "data-key": `del:${a.id}`, text: t("programs.delete"), onclick: () => deleteApp(a) }))))));
 }
 
@@ -707,66 +739,70 @@ async function deleteApp(a) {
 
 function renderAdd() {
   rebuild($("#add"),
-    h("p", { class: "hint rule", text: t("add.hint") }),
-    ...presets.map((p) =>
-      h("div", { class: "preset-row" },
-        h("div", { class: "app-main" },
+    h("p", { class: "hint", text: t("add.hint") }),
+    h("div", { class: "preset-grid" },
+      h("button", { type: "button", class: "preset-choice", "data-key": "add-custom", onclick: () => openNew() },
+        h("strong", { text: t("add.custom") }), h("span", { class: "hint", text: t("add.customHint") })),
+      ...presets.map((p) =>
+        h("button", { type: "button", class: "preset-choice", "data-key": `add:${p.key}`, onclick: () => openNew(p) },
           h("strong", { text: p.name }),
           p.found_path
-            ? h("span", { class: "hint tone-ok app-path", title: p.found_path, text: t("add.found", { path: p.found_path }) })
-            : h("span", { class: "hint", text: t("add.notFound", { exe: p.exe }) })),
-        h("button", { type: "button", class: "small", "data-key": `add:${p.key}`, text: t("add.add"), "aria-label": t("add.addAria", { name: p.name }), onclick: () => addPreset(p) }))),
-    h("div", { class: "actions add-custom" }, h("button", { type: "button", "data-key": "add-custom", text: t("add.custom"), onclick: openNew })));
-}
-
-async function addPreset(p) {
-  const before = new Set(S.config.apps.map((a) => a.id));
-  try {
-    const s = await api("/api/apps", "POST", { preset: p.key });
-    const made = s.config.apps.find((a) => !before.has(a.id));
-    toast(t(made?.enabled ? "add.added" : "add.addedOff", { name: p.name }));
-    if (made) openEdit(made.id);
-  } catch (e) {
-    fail(e);
-  }
+            ? h("span", { class: "hint tone-ok app-path", title: p.found_path, text: t("add.found") })
+            : h("span", { class: "hint", text: t("add.notFound", { exe: p.exe }) })))));
 }
 
 const NEW_APP = {
-  name: "", path: "", cwd: "", args: [], window: "normal", enabled: true,
+  name: "", path: "", cwd: "", args: [], window: "normal", enabled: true, run_as_admin: false,
   wait: { kind: "process", value: "", timeout_secs: 30 },
   on_obs_close: "default", close_timeout_secs: 10, kill_if_stuck: false, restart_on_crash: false, open_url: "",
 };
 const APP_FIELDS = ["name", "path", "cwd", "args", "window", "enabled", "wait.kind", "wait.value", "wait.timeout_secs", "on_obs_close", "close_timeout_secs", "open_url"];
 
-function openEdit(id) {
+function openEdit(id, trigger) {
   const a = S.config.apps.find((x) => x.id === id);
   if (!a) return;
   editing = { id, name: a.name, draft: structuredClone(a), errors: [] };
-  renderEdit();
-  renderPrograms(true);
-  $("#edit-card").scrollIntoView({ block: "nearest" });
-  $("#f-name")?.focus();
+  showProgramDialog(trigger);
 }
 
-function openNew() {
-  editing = { id: null, name: "", draft: structuredClone(NEW_APP), errors: [] };
+function openNew(preset) {
+  const draft = structuredClone(NEW_APP);
+  if (preset) Object.assign(draft, {
+    name: preset.name, path: preset.found_path ?? "", wait: structuredClone(preset.wait), open_url: preset.open_url,
+  });
+  editing = { id: null, name: draft.name, draft, errors: [] };
   renderEdit();
-  renderPrograms(true);
-  $("#edit-card").scrollIntoView({ block: "nearest" });
-  $("#f-name")?.focus();
+  $(preset && !draft.path ? "#f-path" : "#f-name").focus();
+}
+
+function showProgramDialog(trigger) {
+  dialogTrigger = trigger;
+  renderEdit();
+  programDialog.showModal();
+  (editing ? $("#f-name") : $("#add [data-key='add-custom']")).focus();
 }
 
 function closeEdit() {
+  if (savingProgram) return;
   editing = null;
-  renderEdit();
-  renderPrograms(true);
+  programDialog.close();
+  $("#edit").replaceChildren();
+  const key = dialogTrigger?.dataset.key;
+  const fallback = key ? document.querySelector(`[data-key="${CSS.escape(key)}"]`) : null;
+  (dialogTrigger?.isConnected ? dialogTrigger : fallback ?? $("#add-program")).focus();
+  dialogTrigger = null;
 }
 
 /** The edit form is built from `editing.draft` (updated on every keystroke), never from the poll. */
 function renderEdit() {
-  const card = $("#edit-card");
-  card.hidden = !editing;
-  if (!editing) return $("#edit").replaceChildren();
+  const box = $("#edit");
+  $("#add").hidden = Boolean(editing);
+  box.hidden = !editing;
+  if (!editing) {
+    $("#edit-title").textContent = t("add.title");
+    renderAdd();
+    return;
+  }
   const d = editing.draft;
   $("#edit-title").textContent = editing.id ? t("edit.title", { name: editing.name }) : t("edit.newTitle");
   const errs = errorsByField(editing.errors, APP_FIELDS);
@@ -779,36 +815,45 @@ function renderEdit() {
   });
   const onClose = select(["default", "leave", "close"].map((k) => [k, t(`edit.onClose.${k}`)]), d.on_obs_close, (v) => (d.on_obs_close = v));
   const args = h("textarea", { rows: "3", spellcheck: "false", value: d.args.join("\n"), oninput: (e) => (d.args = lines(e.target.value)) });
-  $("#edit").replaceChildren(
+  const advancedErrors = Object.keys(errs).some((k) => k && k !== "name" && k !== "path");
+  const section = (key, ...fields) => h("section", { class: "program-section" }, h("h3", { text: t(key) }), ...fields);
+  box.replaceChildren(
     h("form", { class: "stack", novalidate: true, onsubmit: (e) => {
       e.preventDefault();
       saveEdit();
     } },
-      field("name", t("edit.name"), text("name", { maxlength: "60", autocomplete: "off" }), null, errs),
-      field("path", t("edit.path"), text("path", { class: "mono-input", spellcheck: "false", placeholder: "C:\\…\\program.exe" }), t("edit.pathHint"), errs),
-      checkField(t("edit.enabled"), d.enabled, (v) => (d.enabled = v), t("edit.enabledHint")),
-      field("cwd", t("edit.cwd"), text("cwd", { class: "mono-input", spellcheck: "false" }), t("edit.cwdHint"), errs),
-      field("args", t("edit.args"), args, t("edit.argsHint"), errs),
-      h("div", { class: "field" }, h("span", { class: "label", text: t("edit.window") }), radios("edit-window", t("edit.window"), [["normal", t("edit.window.normal")], ["minimized", t("edit.window.minimized")]], d.window, (v) => (d.window = v)),
-        ...(errs.window ?? []).map((m) => h("span", { class: "hint tone-bad", text: m }))),
-      h("h3", { text: t("edit.section.start") }),
-      field("wait.kind", t("edit.wait"), kind, t("edit.waitHint"), errs),
-      d.wait.kind === "process" ? null : field("wait.value", t(`edit.value.${d.wait.kind}`), text("wait.value", { class: "mono-input", spellcheck: "false", inputmode: d.wait.kind === "url" ? "url" : "numeric" }), t(`edit.valueHint.${d.wait.kind}`), errs),
-      field("wait.timeout_secs", t("edit.timeout"), number("wait.timeout_secs", 1, 600), t("edit.timeoutHint"), errs),
-      h("h3", { text: t("edit.section.close") }),
-      field("on_obs_close", t("edit.onClose"), onClose, null, errs),
-      field("close_timeout_secs", t("edit.closeTimeout"), number("close_timeout_secs", 1, 120), t("edit.closeTimeoutHint"), errs),
-      checkField(t("edit.kill"), d.kill_if_stuck, (v) => (d.kill_if_stuck = v), t("edit.killHint")),
-      checkField(t("edit.restart"), d.restart_on_crash, (v) => (d.restart_on_crash = v), t("edit.restartHint")),
-      h("h3", { text: t("edit.section.open") }),
-      field("open_url", t("edit.openUrl"), text("open_url", { class: "mono-input", spellcheck: "false", inputmode: "url", placeholder: "http://127.0.0.1:…" }), t("edit.openUrlHint"), errs),
+      h("div", { class: "program-fields" },
+        field("name", t("edit.name"), text("name", { maxlength: "60", autocomplete: "off" }), null, errs),
+        field("path", t("edit.path"), text("path", { class: "mono-input", spellcheck: "false", placeholder: "C:\\…\\program.exe" }), t("edit.pathHint"), errs),
+        checkField(t("edit.enabled"), d.enabled, (v) => (d.enabled = v), t("edit.enabledHint")),
+        checkField(t("edit.admin"), d.run_as_admin, (v) => (d.run_as_admin = v), t("edit.adminHint"))),
+      h("details", { class: "program-advanced", open: advancedErrors || box.querySelector(".program-advanced")?.open },
+        h("summary", { text: t("edit.advanced") }),
+        h("div", { class: "program-options" },
+          section("edit.section.launch",
+            field("cwd", t("edit.cwd"), text("cwd", { class: "mono-input", spellcheck: "false" }), t("edit.cwdHint"), errs),
+            field("args", t("edit.args"), args, t("edit.argsHint"), errs),
+            h("div", { class: `field${errs.window ? " has-error" : ""}` }, h("span", { class: "label", text: t("edit.window") }), radios("edit-window", t("edit.window"), [["normal", t("edit.window.normal")], ["minimized", t("edit.window.minimized")]], d.window, (v) => (d.window = v)),
+              ...(errs.window ?? []).map((m) => h("span", { class: "hint tone-bad", text: m }))),
+            field("open_url", t("edit.openUrl"), text("open_url", { class: "mono-input", spellcheck: "false", inputmode: "url", placeholder: "http://127.0.0.1:…" }), t("edit.openUrlHint"), errs)),
+          section("edit.section.start",
+            field("wait.kind", t("edit.wait"), kind, t("edit.waitHint"), errs),
+            d.wait.kind === "process" ? null : field("wait.value", t(`edit.value.${d.wait.kind}`), text("wait.value", { class: "mono-input", spellcheck: "false", inputmode: d.wait.kind === "url" ? "url" : "numeric" }), t(`edit.valueHint.${d.wait.kind}`), errs),
+            field("wait.timeout_secs", t("edit.timeout"), number("wait.timeout_secs", 1, 600), t("edit.timeoutHint"), errs),
+            checkField(t("edit.restart"), d.restart_on_crash, (v) => (d.restart_on_crash = v), t("edit.restartHint"))),
+          section("edit.section.close",
+            field("on_obs_close", t("edit.onClose"), onClose, null, errs),
+            field("close_timeout_secs", t("edit.closeTimeout"), number("close_timeout_secs", 1, 120), t("edit.closeTimeoutHint"), errs),
+            checkField(t("edit.kill"), d.kill_if_stuck, (v) => (d.kill_if_stuck = v), t("edit.killHint"))))),
       errorBox(editing.errors.length ? [t("edit.errors"), ...errs[""]] : null),
-      h("div", { class: "actions" },
-        h("button", { type: "submit", class: "primary", text: t(editing.id ? "common.save" : "edit.create") }),
-        h("button", { type: "button", text: t("common.cancel"), onclick: closeEdit }))));
+      h("div", { class: "actions dialog-actions" },
+        h("button", { type: "submit", class: "primary", disabled: savingProgram, text: t(editing.id ? "common.save" : "edit.create") }))));
 }
 
 async function saveEdit() {
+  if (savingProgram) return;
+  savingProgram = true;
+  $("#edit button[type='submit']").disabled = true;
   const d = editing.draft;
   const body = { ...d, name: d.name.trim(), path: unquote(d.path), cwd: unquote(d.cwd), open_url: d.open_url.trim(), wait: { ...d.wait, value: d.wait.value.trim() } };
   delete body.id;
@@ -816,12 +861,17 @@ async function saveEdit() {
     if (editing.id) await api(`/api/apps/${enc(editing.id)}`, "PUT", body);
     else await api("/api/apps", "POST", body);
     toast(t("edit.saved", { name: body.name }));
+    savingProgram = false;
     closeEdit();
   } catch (e) {
     if (!e.data?.errors) return fail(e);
     editing.errors = e.data.errors;
     renderEdit();
     $("#edit .has-error input, #edit .has-error select, #edit .has-error textarea, #edit .errors")?.focus?.();
+  } finally {
+    savingProgram = false;
+    const submit = $("#edit button[type='submit']");
+    if (submit) submit.disabled = false;
   }
 }
 

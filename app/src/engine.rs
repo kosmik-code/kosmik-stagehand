@@ -1,5 +1,5 @@
 //! The launch engine: watches the process list for OBS and starts the active profile's programs one
-//! after another. Each one waits for its condition; one retry at most; never a second copy; never elevated.
+//! after another. Each one waits for its condition and avoids opening a second copy.
 //!
 //! When OBS closes, the programs Stagehand itself started in that OBS session are left, closed or asked
 //! about (per program, else the general setting), last started first. A close is always the polite
@@ -8,7 +8,7 @@
 
 use crate::config::{App, Config};
 use crate::log::line as log;
-use crate::procs::{Os, Proc, SpawnError, folder_of};
+use crate::procs::{Os, Proc, SpawnError, folder_of, same_path};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,6 +32,7 @@ pub enum StartError {
     Closing,
     /// Close / restart: the program has no running process Stagehand knows of.
     NotRunning,
+    ForceUnavailable,
     /// An answer with no close question open.
     NoPrompt,
 }
@@ -41,11 +42,9 @@ pub type Notifier = Arc<dyn Fn() + Send + Sync>;
 
 /// Same program: the full path when Windows lets us read it, else the exe name.
 pub fn is_program(p: &Proc, path: &str) -> bool {
-    let norm = |s: &str| s.trim().replace('/', "\\").to_lowercase();
-    let want = norm(path);
     match &p.path {
-        Some(full) => norm(full) == want,
-        None => want.rsplit('\\').next() == Some(p.exe.as_str()),
+        Some(full) => same_path(full, path),
+        None => path.trim().rsplit(['\\', '/']).next().is_some_and(|exe| exe.to_lowercase() == p.exe),
     }
 }
 
@@ -266,6 +265,9 @@ impl Engine {
                 if let Some(p) = app.and_then(|a| procs.iter().find(|p| is_program(p, &a.path))) {
                     log(format!("{id}: now pid {}", p.pid));
                     r.pid = Some(p.pid);
+                    if matches!(r.message, Some("still_open" | "no_window" | "close_access_denied" | "force_failed")) {
+                        r.message = None;
+                    }
                     // Another process than the one Stagehand started: adopted, never Stagehand's to
                     // close on OBS closing or to restart after a crash.
                     if launched.remove(id) {
@@ -453,9 +455,14 @@ impl Engine {
     /// OBS-close OBS running again), nor when `pid` no longer runs this program (a reused pid).
     async fn close_pid(&self, app: &App, pid: u32, session: u64, obs_close: bool) -> &'static str {
         let id = app.id.as_str();
-        let alive = || self.os.processes().iter().any(|p| p.pid == pid);
-        let windows = if alive() { self.os.close_windows(pid) } else { 0 };
+        let alive = || self.os.processes().iter().any(|p| p.pid == pid && is_program(p, &app.path));
+        let close = if alive() { self.os.close_windows(pid) } else { Default::default() };
+        let windows = close.posted;
         log(format!("{id}: asked to close (WM_CLOSE to {windows} windows of pid {pid})"));
+        if windows == 0 && close.access_denied && alive() {
+            self.set(id, "running", Some(pid), Some("close_access_denied"));
+            return "running";
+        }
         if windows == 0 && !app.kill_if_stuck && alive() {
             self.set(id, "running", Some(pid), Some("no_window"));
             return "running";
@@ -493,7 +500,7 @@ impl Engine {
             self.set(id, "stopped", None, None);
             return "stopped";
         }
-        if ours && self.os.kill(pid) {
+        if ours && self.os.kill(pid, &app.path) {
             log(format!("{id}: still open after {} s; force-closed pid {pid} (kill_if_stuck is on)", app.close_timeout_secs));
             self.set(id, "stopped", None, Some("killed"));
             return "stopped";
@@ -531,6 +538,38 @@ impl Engine {
         let e = self.clone();
         self.rt.spawn(async move {
             e.close_pid(&app, pid, session, false).await;
+            e.end();
+        });
+        Ok(())
+    }
+
+    /// One explicit force-close after a failed polite close. Match the run shown at confirmation.
+    pub fn force_close_app(self: &Arc<Self>, id: &str, pid: u32, since_ms: u64) -> Result<(), StartError> {
+        let app = self.app(id)?;
+        let mut i = self.lock();
+        if let Some(e) = i.busy_err() {
+            return Err(e);
+        }
+        let eligible = i.runs.get(id).is_some_and(|r| {
+            r.state == "running" && r.pid == Some(pid) && r.since_ms == since_ms
+                && matches!(r.message, Some("still_open" | "no_window" | "force_failed"))
+        });
+        if !eligible {
+            return Err(StartError::ForceUnavailable);
+        }
+        i.mark_closing(id);
+        i.take_close_slot();
+        drop(i);
+        let e = self.clone();
+        self.rt.spawn(async move {
+            let alive = || e.os.processes().iter().any(|p| p.pid == pid && is_program(p, &app.path));
+            if alive() && e.os.kill(pid, &app.path) {
+                e.set(&app.id, "stopped", None, Some("killed"));
+            } else if alive() {
+                e.set(&app.id, "running", Some(pid), Some("force_failed"));
+            } else {
+                e.set(&app.id, "stopped", None, None);
+            }
             e.end();
         });
         Ok(())
@@ -747,7 +786,7 @@ impl Engine {
             return Err(StartError::Invalid("obs.path: required".into()));
         }
         // OBS looks for its files next to obs64.exe, so it starts in its own folder.
-        let pid = match self.os.spawn(&obs.path, &folder_of(&obs.path), &obs.args, false) {
+        let pid = match self.os.spawn(&obs.path, &folder_of(&obs.path), &obs.args, false, false) {
             Ok(pid) => pid,
             Err(err) => {
                 log(format!("OBS could not be started: {err:?}"));
@@ -806,7 +845,8 @@ impl Engine {
     async fn launch(&self, app: &App) {
         let mut why = "spawn_failed";
         let mut last = None;
-        for attempt in 0..2 {
+        let attempts = if app.run_as_admin { 1 } else { 2 };
+        for attempt in 0..attempts {
             let retry = (attempt == 1).then_some("retry");
             let pid = match self.find(app) {
                 Some(pid) if attempt == 0 => {
@@ -819,14 +859,13 @@ impl Engine {
                 }
                 // Still running from the first try: wait for it again, never a second copy.
                 Some(pid) => pid,
-                None => match self.os.spawn(&app.path, &app.cwd, &app.args, app.window == "minimized") {
+                None => match self.spawn_app(app).await {
                     Ok(pid) => {
                         let mut i = self.lock();
                         i.launched.insert(app.id.clone());
                         i.asked.remove(&app.id);
                         pid
                     }
-                    // Asking again would only bring the same refusal (or a UAC prompt loop).
                     Err(SpawnError::NeedsAdmin) => return self.set(&app.id, "failed", None, Some("needs_admin")),
                     Err(err) => {
                         log(format!("{}: could not be started: {err:?}", app.id));
@@ -846,6 +885,19 @@ impl Engine {
         let procs = self.os.processes();
         let live = last.filter(|pid| procs.iter().any(|p| p.pid == *pid)).or_else(|| procs.iter().find(|p| is_program(p, &app.path)).map(|p| p.pid));
         self.set(&app.id, "failed", live, Some(why));
+    }
+
+    async fn spawn_app(&self, app: &App) -> Result<u32, SpawnError> {
+        if !app.run_as_admin {
+            return self.os.spawn(&app.path, &app.cwd, &app.args, app.window == "minimized", false);
+        }
+        self.set(&app.id, "starting", None, Some("awaiting_admin"));
+        // UAC can wait for the user. Keep the HTTP server and watcher responsive.
+        let os = self.os.clone();
+        let app = app.clone();
+        tokio::task::spawn_blocking(move || os.spawn(&app.path, &app.cwd, &app.args, app.window == "minimized", true))
+            .await
+            .map_err(|e| SpawnError::Other(e.to_string()))?
     }
 
     /// True once the program's wait-for condition holds, false when its timeout runs out.
@@ -1057,7 +1109,7 @@ mod tests {
         assert_eq!(t.spawned_paths(), [path("a")]);
         let pid = t.run("a")["pid"].as_u64().unwrap() as u32;
         assert_eq!(t.state("a").0, "running");
-        t.os.kill(pid);
+        t.os.exit(pid);
         t.e.tick().await;
         assert_eq!(t.state("a"), ("stopped".into(), Value::Null));
         sleep(Duration::from_secs(5)).await;
@@ -1125,7 +1177,7 @@ mod tests {
         let obs = t.os.add("obs64.exe", Some(OBS));
         t.e.tick().await;
         // OBS closes and opens again during the same start: still one queued run.
-        t.os.kill(obs);
+        t.os.exit(obs);
         t.e.tick().await;
         t.os.add("obs64.exe", Some(OBS));
         t.e.tick().await;
@@ -1182,7 +1234,7 @@ mod tests {
         // Launcher stubs: the spawned pid exits; dl's program goes on under another pid.
         let dl2 = t.os.add("dl.exe", Some(&path("dl")));
         for p in [pt, u, dl] {
-            t.os.kill(p);
+            t.os.exit(p);
         }
         t.e.tick().await;
         for id in ["pt", "u", "dl"] {
@@ -1192,7 +1244,7 @@ mod tests {
         // Gone for real: no pid, no program, no answer.
         t.os.set_port(9700, false);
         t.os.set_url("http://127.0.0.1:9800/", false);
-        t.os.kill(dl2);
+        t.os.exit(dl2);
         t.e.tick().await;
         for id in ["pt", "u", "dl"] {
             assert_eq!(t.state(id), ("stopped".into(), Value::Null), "{id}");
@@ -1210,7 +1262,7 @@ mod tests {
         let pid = t.run("q")["pid"].as_u64().expect("the live pid is kept") as u32;
         t.e.tick().await;
         assert_eq!(t.state("q"), ("failed".into(), json!("timeout")));
-        t.os.kill(pid);
+        t.os.exit(pid);
         t.e.tick().await;
         assert_eq!(t.state("q"), ("stopped".into(), Value::Null));
         assert_eq!(t.run("q")["pid"], Value::Null);
@@ -1249,7 +1301,7 @@ mod tests {
         assert_eq!(t.e.start_programs().map(|_| ()), Ok(()), "the slot is free");
         t.e.idle().await;
         assert_eq!(t.spawned_paths(), [OBS.to_string(), path("a")]);
-        t.os.kill(t.run("a")["pid"].as_u64().unwrap() as u32);
+        t.os.exit(t.run("a")["pid"].as_u64().unwrap() as u32);
         sleep(Duration::from_secs(40)).await;
         t.e.idle().await;
         assert_eq!(t.e.obs_view(), json!({ "running": true }));
@@ -1519,6 +1571,49 @@ mod tests {
         assert_eq!(t.state("nw"), ("running".into(), json!("no_window")));
         assert_eq!(t.run("nw")["pid"], nw);
         assert!(t.alive(nw));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn force_close_requires_the_run_that_failed_to_close() {
+        let t = setup(vec![with("tray", |a| a.close_timeout_secs = 2)]);
+        t.os.on_close(&path("tray"), Close::Ignore);
+        t.e.start_app("tray").unwrap();
+        t.e.idle().await;
+        let pid = pid_of(&t, "tray");
+        let since = || t.run("tray")["since_ms"].as_u64().unwrap();
+        assert_eq!(t.e.force_close_app("tray", pid, since()), Err(StartError::ForceUnavailable));
+        t.e.close_app("tray").unwrap();
+        t.e.idle().await;
+        assert_eq!(t.state("tray").1, "still_open");
+        assert_eq!(t.e.force_close_app("tray", pid, since() - 1), Err(StartError::ForceUnavailable));
+        assert_eq!(t.e.force_close_app("tray", pid + 1, since()), Err(StartError::ForceUnavailable));
+        assert!(t.os.kills().is_empty());
+        let other = t.os.add("tray.exe", Some(&path("tray")));
+        t.e.force_close_app("tray", pid, since()).unwrap();
+        t.e.idle().await;
+        assert_eq!(t.os.kills(), [pid]);
+        assert!(t.alive(other));
+        assert_eq!(t.state("tray"), ("stopped".into(), json!("killed")));
+        assert!(!t.cfg.get().apps[0].kill_if_stuck);
+    }
+
+    #[tokio::test]
+    async fn declining_elevation_skips_the_retry_and_starts_the_next_program() {
+        let t = setup(vec![with("admin", |a| {
+            a.run_as_admin = true;
+            a.window = "minimized".into();
+            a.args.push("one argument".into());
+        }), app("regular", "process", "", 30)]);
+        t.os.script(&path("admin"), vec![Outcome::Fail(SpawnError::AdminCancelled)]);
+        t.e.start_programs().unwrap();
+        t.e.idle().await;
+        let spawned = t.os.spawned();
+        assert_eq!(t.spawned_paths(), [path("admin"), path("regular")]);
+        assert!(spawned[0].run_as_admin && spawned[0].minimized);
+        assert_eq!(spawned[0].args, ["one argument"]);
+        assert!(!spawned[1].run_as_admin);
+        assert_eq!(t.state("admin"), ("failed".into(), json!("admin_cancelled")));
+        assert_eq!(t.state("regular").0, "running");
     }
 
     #[tokio::test(start_paused = true)]

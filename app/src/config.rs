@@ -42,6 +42,7 @@ pub struct App {
     pub args: Vec<String>,
     /// "normal" | "minimized"
     pub window: String,
+    pub run_as_admin: bool,
     pub enabled: bool,
     pub wait: Wait,
     /// "default" (the global setting) | "leave" | "close"
@@ -62,6 +63,7 @@ impl Default for App {
             cwd: String::new(),
             args: Vec::new(),
             window: "normal".into(),
+            run_as_admin: false,
             enabled: true,
             wait: Wait::default(),
             on_obs_close: "default".into(),
@@ -197,6 +199,12 @@ fn check_app(errs: &mut Vec<String>, a: &App) {
     }
     if a.enabled && a.path.trim().is_empty() {
         err("path", "required");
+    }
+    if a.run_as_admin && !a.path.trim().is_empty() {
+        let path = Path::new(a.path.trim());
+        if !path.is_absolute() || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+            err("path", "admin_exe_required");
+        }
     }
     if !["normal", "minimized"].contains(&a.window.as_str()) {
         err("window", "invalid_choice");

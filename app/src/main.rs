@@ -222,6 +222,26 @@ fn headless(opts: Options) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == kosmik_stagehand::elevated::HELPER_ARG) {
+        if let Err(err) = kosmik_stagehand::elevated::run_helper(&args[2..]) {
+            eprintln!("Elevated launch helper: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    match kosmik_stagehand::procs::restart_unelevated() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            let msg = if spanish() {
+                format!("No se pudo abrir Stagehand con los permisos del escritorio de Windows. Abrilo desde el menú Inicio.\n\n{e}")
+            } else {
+                format!("Stagehand couldn't start with the Windows desktop's permissions. Open it from the Start menu.\n\n{e}")
+            };
+            message_box(&msg);
+            std::process::exit(1);
+        }
+    }
     let opts = Options::from_env();
     if args.iter().any(|a| a == "--headless") {
         return headless(opts);

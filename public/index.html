@@ -41,35 +41,34 @@
 
   <!-- ============================================================ Status tab -->
   <main id="tab-status" class="layout" data-panel="status">
-    <div class="col main">
-      <section class="card"><h2 data-i18n="status.title">Your programs</h2><div id="board"><p class="empty" data-i18n="status.empty">Nothing to show yet.</p></div></section>
-      <!-- Read-out of the programs' state changes (the rows are rebuilt, so this one stays put). -->
-      <div id="board-live" class="sr-only" aria-live="polite"></div>
-    </div>
-    <aside class="col side">
-      <section class="card"><h2 data-i18n="board.startTitle">Start</h2><div id="starter" class="starter"></div></section>
-    </aside>
+    <section class="card" id="starter"></section>
+    <section class="card"><h2 data-i18n="status.title">Your programs</h2><div id="board"><p class="empty" data-i18n="status.empty">Nothing to show yet.</p></div></section>
+    <div id="board-live" class="sr-only" aria-live="polite"></div>
   </main>
 
   <!-- ============================================================ Programs tab -->
   <main id="tab-programs" class="layout" data-panel="programs" hidden>
-    <div class="col main">
-      <section class="card"><h2 data-i18n="profiles.title">Profiles</h2><div id="profiles"></div></section>
-      <section class="card">
-        <div class="row-between"><h2 data-i18n="programs.title">Programs to start</h2><p class="hint" data-i18n="programs.order">They start from top to bottom, each one when the previous one is ready.</p></div>
-        <div id="programs"></div>
-      </section>
-    </div>
-    <aside class="col side">
-      <section class="card" id="edit-card" hidden><h2 id="edit-title"></h2><div id="edit"></div></section>
-      <section class="card"><h2 data-i18n="add.title">Add program</h2><div id="add"></div></section>
-    </aside>
+    <section class="card"><h2 data-i18n="profiles.title">Profiles</h2><div id="profiles"></div></section>
+    <section class="card">
+      <div class="row-between">
+        <h2 data-i18n="programs.title">Programs to start</h2>
+        <button type="button" id="add-program" class="primary" data-i18n="add.title">Add program</button>
+      </div>
+      <div id="programs"></div>
+    </section>
   </main>
+  <dialog id="program-dialog" class="card" aria-labelledby="edit-title">
+    <div class="row-between dialog-heading">
+      <h2 id="edit-title"></h2>
+      <button type="button" id="close-program-dialog" data-i18n="common.cancel">Cancel</button>
+    </div>
+    <div id="add"></div>
+    <div id="edit"></div>
+  </dialog>
 
   <!-- ============================================================ Pre-flight tab -->
   <main id="tab-check" class="layout" data-panel="check" hidden>
     <div class="col main"><section class="card"><h2 data-i18n="check.title">Pre-flight check</h2><div id="checks"></div></section></div>
-    <aside class="col side"></aside>
   </main>
 
   <!-- ============================================================ Settings tab -->

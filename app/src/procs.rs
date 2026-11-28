@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
@@ -24,6 +25,7 @@ pub enum SpawnError {
     NotFound,
     /// Windows error 740: the program asks for administrator rights.
     NeedsAdmin,
+    AdminCancelled,
     Other(String),
 }
 
@@ -33,6 +35,7 @@ impl SpawnError {
         match self {
             SpawnError::NotFound => "not_found",
             SpawnError::NeedsAdmin => "needs_admin",
+            SpawnError::AdminCancelled => "admin_cancelled",
             SpawnError::Other(_) => "spawn_failed",
         }
     }
@@ -40,11 +43,12 @@ impl SpawnError {
 
 pub trait Os: Send + Sync {
     fn processes(&self) -> Vec<Proc>;
-    /// Starts `path` itself (no shell, no elevation); `cwd` "" = the program's folder.
-    fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool) -> Result<u32, SpawnError>;
-    /// Sends WM_CLOSE to the process's top-level windows; how many got it.
-    fn close_windows(&self, pid: u32) -> u32;
-    fn kill(&self, pid: u32) -> bool;
+    /// Starts `path` directly, or through the Windows elevation prompt when requested.
+    /// An empty working directory uses the executable's folder.
+    fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool, run_as_admin: bool) -> Result<u32, SpawnError>;
+    /// Sends WM_CLOSE to the process's top-level windows and reports Windows access denials.
+    fn close_windows(&self, pid: u32) -> CloseWindows;
+    fn kill(&self, pid: u32, path: &str) -> bool;
     fn port_open(&self, port: u16) -> Fut<'_>;
     fn url_ok<'a>(&'a self, url: &'a str) -> Fut<'a>;
     /// Where OBS keeps its settings (%APPDATA%\obs-studio). Only ever read, never written.
@@ -57,9 +61,20 @@ pub trait Os: Send + Sync {
     fn resolve<'a>(&'a self, host: &'a str, port: u16, timeout: Duration) -> Addrs<'a>;
 }
 
+#[derive(Default)]
+pub struct CloseWindows {
+    pub posted: u32,
+    pub access_denied: bool,
+}
+
 /// The program's folder (what an empty working folder means).
 pub fn folder_of(path: &str) -> String {
     std::path::Path::new(path).parent().map(|p| p.display().to_string()).unwrap_or_default()
+}
+
+pub fn same_path(a: &str, b: &str) -> bool {
+    let normalize = |path: &str| path.trim().replace('/', "\\").to_lowercase();
+    normalize(a) == normalize(b)
 }
 
 /// One argument, quoted the way Windows programs split their command line.
@@ -84,23 +99,109 @@ pub fn quote(arg: &str) -> String {
     out
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Keep the browser-facing controller at desktop privileges. An elevated invocation hands off
+/// before loading configuration or serving requests, so a launch still goes through Windows UAC.
+pub fn restart_unelevated() -> std::io::Result<bool> {
+    use std::io::Error;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, TokenPrimary};
+    use windows_sys::Win32::System::Environment::GetCommandLineW;
+    use windows_sys::Win32::System::Threading::{CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    fn token(process: HANDLE, access: u32) -> std::io::Result<OwnedHandle> {
+        let mut h = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(process, access, &mut h) } == 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(h) })
+    }
+
+    fn elevated(token: &OwnedHandle) -> std::io::Result<bool> {
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+        let mut returned = 0;
+        if unsafe { GetTokenInformation(token.as_raw_handle(), TokenElevation, (&mut elevation as *mut TOKEN_ELEVATION).cast(), size, &mut returned) } == 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(elevation.TokenIsElevated != 0)
+    }
+
+    if !elevated(&token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?)? {
+        return Ok(false);
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut pid) };
+    let shell = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if shell.is_null() {
+        return Err(Error::last_os_error());
+    }
+    let shell = unsafe { OwnedHandle::from_raw_handle(shell) };
+    let shell_token = token(shell.as_raw_handle(), TOKEN_DUPLICATE | TOKEN_QUERY)?;
+    if elevated(&shell_token)? {
+        return Err(Error::other("the Windows desktop is also running as administrator"));
+    }
+    let mut primary = std::ptr::null_mut();
+    let access = TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY;
+    if unsafe { DuplicateTokenEx(shell_token.as_raw_handle(), access, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut primary) } == 0 {
+        return Err(Error::last_os_error());
+    }
+    let primary = unsafe { OwnedHandle::from_raw_handle(primary) };
+    let exe: Vec<u16> = std::env::current_exe()?.as_os_str().encode_wide().chain(Some(0)).collect();
+    let command = unsafe {
+        let ptr = GetCommandLineW();
+        let len = (0..).find(|&i| *ptr.add(i) == 0).unwrap();
+        std::slice::from_raw_parts(ptr, len + 1).to_vec()
+    };
+    let mut command = command;
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    unsafe {
+        if CreateProcessWithTokenW(primary.as_raw_handle(), 0, exe.as_ptr(), command.as_mut_ptr(), 0, std::ptr::null(), std::ptr::null(), &startup, &mut process) == 0 {
+            return Err(Error::last_os_error());
+        }
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    Ok(true)
 }
 
 fn image_path(pid: u32) -> Option<String> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return None;
         }
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0;
+        let path = process_image(h);
         CloseHandle(h);
-        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+        path
+    }
+}
+
+fn process_image(h: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) } != 0;
+    ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+pub(crate) fn spawn_error(code: u32, path: &str) -> SpawnError {
+    match code {
+        2 | 3 => SpawnError::NotFound,
+        267 if !std::path::Path::new(path).exists() => SpawnError::NotFound,
+        740 => SpawnError::NeedsAdmin,
+        1223 => SpawnError::AdminCancelled,
+        _ => SpawnError::Other(format!("error {code}: {}", std::io::Error::from_raw_os_error(code as i32))),
     }
 }
 
@@ -127,7 +228,7 @@ fn top_windows(pid: u32) -> Vec<(windows_sys::Win32::Foundation::HWND, bool)> {
 }
 
 #[cfg(test)]
-fn has_visible_window(pid: u32) -> bool {
+pub(crate) fn has_visible_window(pid: u32) -> bool {
     top_windows(pid).iter().any(|(_, visible)| *visible)
 }
 
@@ -177,11 +278,58 @@ async fn check_url(url: &str) -> bool {
 const CONNECT: Duration = Duration::from_millis(500);
 const URL_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub(crate) fn spawn_direct(path: &str, cwd: &str, args: &[String], minimized: bool) -> Result<(u32, OwnedHandle), u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CreateProcessW, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
+    let mut line = format!("\"{path}\"");
+    for arg in args {
+        line.push(' ');
+        line.push_str(&quote(arg));
+    }
+    let (app, dir, mut line) = (wide(path), wide(cwd), wide(&line));
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    if minimized {
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_SHOWMINNOACTIVE as u16;
+    }
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let dir_ptr = if cwd.is_empty() { std::ptr::null() } else { dir.as_ptr() };
+    let ok = unsafe { CreateProcessW(app.as_ptr(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NEW_PROCESS_GROUP, std::ptr::null(), dir_ptr, &si, &mut pi) };
+    if ok == 0 {
+        return Err(unsafe { GetLastError() });
+    }
+    unsafe {
+        CloseHandle(pi.hThread);
+        Ok((pi.dwProcessId, OwnedHandle::from_raw_handle(pi.hProcess)))
+    }
+}
+
+/// Post the same close message as the window's X, including to hidden tray windows.
+pub(crate) fn post_close(pid: u32) -> CloseWindows {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    let mut result = CloseWindows::default();
+    for (hwnd, _) in top_windows(pid) {
+        if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+            result.posted += 1;
+        } else if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            result.access_denied = true;
+        }
+    }
+    result
+}
+
 /// The real Windows calls.
-pub struct WinOs;
+#[derive(Default)]
+pub struct WinOs {
+    elevated: crate::elevated::Children,
+}
 
 impl Os for WinOs {
     fn processes(&self) -> Vec<Proc> {
+        self.elevated.reap();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
         let mut out = Vec::new();
@@ -206,62 +354,40 @@ impl Os for WinOs {
         out
     }
 
-    fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool) -> Result<u32, SpawnError> {
-        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
-        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CreateProcessW, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW};
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
-        let dir = if cwd.trim().is_empty() { folder_of(path) } else { cwd.to_string() };
-        let mut line = format!("\"{path}\"");
-        for a in args {
-            line.push(' ');
-            line.push_str(&quote(a));
+    fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool, run_as_admin: bool) -> Result<u32, SpawnError> {
+        let default_dir;
+        let dir = if cwd.trim().is_empty() {
+            default_dir = folder_of(path);
+            &default_dir
+        } else {
+            cwd
+        };
+        if run_as_admin {
+            return self.elevated.spawn(path, dir, args, minimized);
         }
-        let (app, dir_w, mut line) = (wide(path), wide(&dir), wide(&line));
-        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
-        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        if minimized {
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_SHOWMINNOACTIVE as u16;
-        }
-        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        let dir_ptr = if dir.is_empty() { std::ptr::null() } else { dir_w.as_ptr() };
-        // The program itself (no shell, so no "runas"), no inherited handles, the user's own rights.
-        let ok = unsafe { CreateProcessW(app.as_ptr(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NEW_PROCESS_GROUP, std::ptr::null(), dir_ptr, &si, &mut pi) } != 0;
-        if !ok {
-            return Err(match unsafe { GetLastError() } {
-                2 | 3 => SpawnError::NotFound,
-                // "The directory name is invalid" because the program's own folder is missing.
-                267 if !std::path::Path::new(path).exists() => SpawnError::NotFound,
-                740 => SpawnError::NeedsAdmin,
-                code => SpawnError::Other(format!("error {code}: {}", std::io::Error::from_raw_os_error(code as i32))),
-            });
-        }
-        unsafe {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
-        Ok(pi.dwProcessId)
+        spawn_direct(path, dir, args, minimized).map(|(pid, _)| pid).map_err(|code| spawn_error(code, path))
     }
 
     /// The polite close: WM_CLOSE (what the window's X does) to every top-level window of that process,
     /// hidden ones too (tray programs keep only hidden windows). Posted, so a program asking "save
     /// changes?" never blocks Stagehand.
-    fn close_windows(&self, pid: u32) -> u32 {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-        top_windows(pid).into_iter().filter(|(hwnd, _)| unsafe { PostMessageW(*hwnd, WM_CLOSE, 0, 0) } != 0).count() as u32
+    fn close_windows(&self, pid: u32) -> CloseWindows {
+        self.elevated.close(pid).unwrap_or_else(|| post_close(pid))
     }
 
-    /// Force-ends the process. The engine calls it only for a program with kill_if_stuck, only for the
-    /// pid it tracks for it, and only after the polite close timed out.
-    fn kill(&self, pid: u32) -> bool {
+    /// Verify the image on the handle used to terminate the tracked process.
+    fn kill(&self, pid: u32, path: &str) -> bool {
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess};
+        if let Some(killed) = self.elevated.kill(pid, path) {
+            return killed;
+        }
         unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid);
             if h.is_null() {
                 return false;
             }
-            let ok = TerminateProcess(h, 1) != 0;
+            let ok = process_image(h).is_some_and(|image| same_path(&image, path)) && TerminateProcess(h, 1) != 0;
             CloseHandle(h);
             ok
         }
@@ -347,6 +473,7 @@ pub mod fake {
         pub cwd: String,
         pub args: Vec<String>,
         pub minimized: bool,
+        pub run_as_admin: bool,
         /// Since the fake was made.
         pub at: Duration,
     }
@@ -482,10 +609,10 @@ pub mod fake {
             list
         }
 
-        fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool) -> Result<u32, SpawnError> {
+        fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool, run_as_admin: bool) -> Result<u32, SpawnError> {
             let mut st = self.st();
             let at = Instant::now() - self.t0;
-            st.spawned.push(Spawned { path: path.into(), cwd: cwd.into(), args: args.to_vec(), minimized, at });
+            st.spawned.push(Spawned { path: path.into(), cwd: cwd.into(), args: args.to_vec(), minimized, run_as_admin, at });
             let outcome = st.script.get_mut(path).and_then(VecDeque::pop_front).unwrap_or(Outcome::Appear(Duration::ZERO));
             st.next_pid += 1;
             let pid = st.next_pid;
@@ -499,26 +626,27 @@ pub mod fake {
             }
         }
 
-        fn close_windows(&self, pid: u32) -> u32 {
+        fn close_windows(&self, pid: u32) -> CloseWindows {
             let mut st = self.st();
             st.closes.push(pid);
-            let Some(p) = st.procs.iter().find(|(_, p)| p.pid == pid).map(|(_, p)| p.clone()) else { return 0 };
+            let Some(p) = st.procs.iter().find(|(_, p)| p.pid == pid).map(|(_, p)| p.clone()) else { return CloseWindows::default() };
             let how = st.on_close.iter().find(|(path, _)| p.path.as_deref() == Some(path.as_str()) || exe_of(path) == p.exe).map(|(_, c)| c.clone());
-            match how.unwrap_or(Close::ExitAfter(Duration::from_secs(1))) {
+            let posted = match how.unwrap_or(Close::ExitAfter(Duration::from_secs(1))) {
                 Close::ExitAfter(d) => {
                     st.exits.entry(pid).or_insert(Instant::now() + d);
                     1
                 }
                 Close::Ignore => 1,
                 Close::NoWindow => 0,
-            }
+            };
+            CloseWindows { posted, access_denied: false }
         }
 
-        fn kill(&self, pid: u32) -> bool {
+        fn kill(&self, pid: u32, path: &str) -> bool {
             let mut st = self.st();
             st.kills.push(pid);
             let before = st.procs.len();
-            st.procs.retain(|(_, p)| p.pid != pid);
+            st.procs.retain(|(_, p)| p.pid != pid || !p.path.as_deref().is_some_and(|p| same_path(p, path)));
             st.procs.len() < before
         }
 
@@ -570,7 +698,7 @@ mod tests {
     fn lists_this_process_with_its_full_path() {
         let me = std::process::id();
         let exe = std::env::current_exe().unwrap().display().to_string();
-        let list = WinOs.processes();
+        let list = WinOs::default().processes();
         let p = list.iter().find(|p| p.pid == me).expect("this test process is listed");
         assert_eq!(p.exe, exe.rsplit('\\').next().unwrap().to_lowercase());
         assert!(p.path.as_deref().is_some_and(|path| path.eq_ignore_ascii_case(&exe)), "{:?} vs {exe}", p.path);
@@ -580,14 +708,14 @@ mod tests {
     fn spawns_a_harmless_program_minimized_and_reports_missing_ones() {
         let ping = r"C:\Windows\System32\PING.EXE";
         let args = ["-n".to_string(), "3".into(), "127.0.0.1".into()];
-        let pid = WinOs.spawn(ping, r"C:\Windows\Temp", &args, true).expect("ping starts");
-        let listed = WinOs.processes().into_iter().find(|p| p.pid == pid);
-        WinOs.kill(pid);
+        let pid = WinOs::default().spawn(ping, r"C:\Windows\Temp", &args, true, false).expect("ping starts");
+        let listed = WinOs::default().processes().into_iter().find(|p| p.pid == pid);
+        WinOs::default().kill(pid, ping);
         let p = listed.expect("ping is listed");
         assert_eq!(p.exe, "ping.exe");
         assert!(p.path.is_some_and(|path| path.eq_ignore_ascii_case(ping)));
-        assert_eq!(WinOs.spawn(r"C:\Windows\System32\no-such-program-sh.exe", "", &[], false), Err(SpawnError::NotFound));
-        assert_eq!(WinOs.spawn(r"C:\No Such Folder SH\x.exe", "", &[], false), Err(SpawnError::NotFound));
+        assert_eq!(WinOs::default().spawn(r"C:\Windows\System32\no-such-program-sh.exe", "", &[], false, false), Err(SpawnError::NotFound));
+        assert_eq!(WinOs::default().spawn(r"C:\No Such Folder SH\x.exe", "", &[], false, false), Err(SpawnError::NotFound));
     }
 
     /// A throwaway PowerShell window this test starts itself: the close must end it. Nothing else is
@@ -615,7 +743,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        let sent = WinOs.close_windows(pid);
+        let sent = WinOs::default().close_windows(pid).posted;
         let t1 = Instant::now();
         while child.try_wait().ok().flatten().is_none() {
             if t1.elapsed() > Duration::from_secs(10) {
@@ -641,32 +769,32 @@ mod tests {
                 let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await;
             }
         });
-        assert!(WinOs.port_open(port).await);
-        assert!(WinOs.url_ok(&format!("http://127.0.0.1:{port}/ok")).await);
-        assert!(!WinOs.url_ok(&format!("http://127.0.0.1:{port}/busy")).await);
-        assert!(WinOs.url_ok(&format!("https://127.0.0.1:{port}/")).await, "https only checks the connection");
+        assert!(WinOs::default().port_open(port).await);
+        assert!(WinOs::default().url_ok(&format!("http://127.0.0.1:{port}/ok")).await);
+        assert!(!WinOs::default().url_ok(&format!("http://127.0.0.1:{port}/busy")).await);
+        assert!(WinOs::default().url_ok(&format!("https://127.0.0.1:{port}/")).await, "https only checks the connection");
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let free = closed.local_addr().unwrap().port();
         drop(closed);
-        assert!(!WinOs.port_open(free).await);
-        assert!(!WinOs.url_ok(&format!("http://127.0.0.1:{free}/")).await);
+        assert!(!WinOs::default().port_open(free).await);
+        assert!(!WinOs::default().url_ok(&format!("http://127.0.0.1:{free}/")).await);
     }
 
     #[test]
     fn reads_the_free_space_of_c_and_not_of_a_missing_drive() {
-        let free = WinOs.disk_free(r"C:\").expect("C: can be read");
+        let free = WinOs::default().disk_free(r"C:\").expect("C: can be read");
         assert!(free > 0, "{free}");
         let missing = ('D'..='Z').rev().find(|l| !std::path::Path::new(&format!(r"{l}:\")).exists()).expect("a free drive letter");
-        assert_eq!(WinOs.disk_free(&format!(r"{missing}:\")), None);
+        assert_eq!(WinOs::default().disk_free(&format!(r"{missing}:\")), None);
     }
 
     #[tokio::test]
     async fn connects_to_a_listener_and_not_to_a_closed_port() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        assert!(WinOs.connect(addr, Duration::from_secs(1)).await);
+        assert!(WinOs::default().connect(addr, Duration::from_secs(1)).await);
         drop(listener);
-        assert!(!WinOs.connect(addr, Duration::from_secs(1)).await);
-        assert_eq!(WinOs.resolve("127.0.0.1", 443, Duration::from_secs(1)).await, vec![SocketAddr::from(([127, 0, 0, 1], 443))]);
+        assert!(!WinOs::default().connect(addr, Duration::from_secs(1)).await);
+        assert_eq!(WinOs::default().resolve("127.0.0.1", 443, Duration::from_secs(1)).await, vec![SocketAddr::from(([127, 0, 0, 1], 443))]);
     }
 }
