@@ -6,34 +6,32 @@ You open OBS, and Stagehand starts the rest: Streamer.bot, Speaker.bot, StreamLi
 
 ![The Stagehand status board](docs/status-board.png)
 
-- **Any program you want.** Add Streamer.bot, Speaker.bot, StreamLinkr, Kosmik Voice, Kosmik Layouts or any other program yourself: its file, its folder, its arguments.
-- **Start in order.** Stagehand skips programs that are already running and continues when a program fails to start.
+- **Any program you want.** Pick Streamer.bot, Speaker.bot, StreamLinkr, Kosmik Voice or Kosmik Layouts from the presets, or add any other program with **Browse…**.
+- **Started in order.** Programs that are already running are left alone, and one that fails to start doesn't hold up the rest.
 - **A real status board.** See what's running, for how long, and what went wrong, with Start, Restart and Close for each program.
 - **A pre-flight check** before you go live: OBS, its WebSocket server, Discord, free disk space, internet, and your programs.
-- **What happens when OBS closes is your choice:** leave everything open, close what Stagehand opened, or ask.
+- **Your choice when OBS closes:** leave everything open, close what Stagehand opened, or ask you.
+- **Administrator launches** for programs that need them, such as StreamLinkr.
 - **Profiles** for different setups (streaming, recording only, testing), switchable from the page, the tray or a hotkey, and **Stream Deck hooks** so one button does it.
-- **Same looks and languages as the other Kosmik apps**: Spanish or English, and Studio, Daylight or Pixel.
 
-The page is in Spanish or English and comes in three looks, shared with [Kosmik Voice](https://github.com/kosmik-code/kosmik-voice) and [Kosmik Layouts](https://github.com/kosmik-code/kosmik-layouts).
+The page is in Spanish or English and comes in three looks (Studio, Daylight, Pixel), shared with [Kosmik Voice](https://github.com/kosmik-code/kosmik-voice) and [Kosmik Layouts](https://github.com/kosmik-code/kosmik-layouts).
 
 ## What you need
 
 - Windows 10 or 11.
-- OBS installed if you want Stagehand to open it for you (Stagehand works with any OBS version; it only needs to see the OBS program).
+- OBS, any version: Stagehand only watches for its program. (The pre-flight check's WebSocket test needs OBS 28 or newer.)
 
 ## Install
 
 1. Download **`Kosmik-Stagehand_…_x64-setup.exe`** from the [latest release](https://github.com/kosmik-code/kosmik-stagehand/releases/latest) and run it. No admin rights needed.
 2. Windows may say *"Windows protected your PC"*, because the installer isn't signed yet. Press **More info → Run anyway**.
-3. The control page opens in your browser. Stagehand now lives in the tray, next to the clock: click its icon to open the page again, right-click it for *Start everything*, *Start with Windows* and *Quit*.
+3. The control page opens in your browser. Stagehand now lives in the tray, next to the clock: click its icon to open the page again, right-click it to *Start everything*, choose the profile, quit, or stop it starting with Windows.
 
-It's tiny, and it starts with Windows so it's already waiting when you open OBS.
-
-Prefer running it from the source code with Rust? See [Run from source](#run-from-source).
+It's tiny: about a 2.5 MB download, and a few MB of memory while it waits in the tray. It starts with Windows, so it's already waiting when you open OBS. To build and launch it yourself, see [Run from source](#run-from-source).
 
 ## Set it up
 
-1. **Add your programs.** On the **Programs** tab, select **Add program**, then pick a preset or enter your own program's name and executable (**Browse…** opens Windows' file window). Stagehand fills in the executable for installations it recognizes. Select **Add** to save the program to the active profile. The **In <profile>** chip on each program says whether the active profile starts it.
+1. **Add your programs.** On the **Programs** tab, press **Add program**, then pick a preset or choose *Another program…* and press **Browse…** to find its `.exe`. Presets find the program by themselves when it's installed in the usual place. Press **Add** and it joins the active profile. The **In Stream** chip on each program (named after your active profile) says whether that profile starts it.
 2. **Say when each one is ready.** Under **Advanced options**, choose what to wait for:
    - **The process is up** (the usual choice)
    - **A port answers** (for example Streamer.bot's WebSocket port)
@@ -42,8 +40,10 @@ Prefer running it from the source code with Rust? See [Run from source](#run-fro
 
    Each has a time limit. The next program starts when this one is ready, or when it gives up. Drag a program by its handle, or use the arrows, to change the order.
 3. **Let it open OBS too, if you like.** Under **Settings**, set the OBS program. Then the tray's *Start everything* opens OBS first and starts the rest when OBS is up.
-4. **Choose what happens when OBS closes.** Under **Settings**: leave everything running, close the programs Stagehand opened, or ask me. Any program can override this.
+4. **Choose what happens when OBS closes.** Under **Settings**: *Leave everything running*, *Close the programs Stagehand started*, or *Ask me* (the page asks, and if you don't answer, they stay open). Any program can choose otherwise in its own settings.
 5. **Optionally, add profiles.** A profile is a set of programs. Keep *Stream* for everything and add, say, *Recording only* with the programs you need for that.
+
+Then run the **Pre-flight** check once, and open OBS: the status board shows each program starting.
 
 ## Good to know
 
@@ -56,7 +56,7 @@ Prefer running it from the source code with Rust? See [Run from source](#run-fro
 - **Administrator launches.** In the program editor, enable **Run as administrator** for an app such as StreamLinkr. Approve Kosmik Stagehand in the Windows prompt. Stagehand can then ask that program to close when OBS exits or when you select **Close** on the status board.
 - **Stagehand never edits other programs' settings or files.**
 - **The pre-flight check never changes anything.** It looks at OBS, its WebSocket server, Discord, free disk space, the internet and your programs. It reads only whether the OBS WebSocket server is on and on which port; the password is never read.
-- **Hotkeys:** **Ctrl+Alt+Shift+S** starts everything. *Stop all* and *Next profile* are off until you set them, on the **Settings** tab, where you can also change or turn off *Start everything*. A Stream Deck's *Hotkey* action can press them.
+- **Hotkeys:** **Ctrl+Alt+Shift+S** starts everything. *Stop all* and *Next profile* are off until you set them, on the **Settings** tab, where you can also change or turn off *Start everything*. (Kosmik Layouts already uses Ctrl+Alt+Shift+L and N, and Kosmik Voice Ctrl+Alt+Shift+H; the page tells you if a combination is taken.) A Stream Deck's *Hotkey* action can press them.
 - **Stream Deck hooks:** the **Settings** tab lists a web address per action (start everything, start the programs, stop all, pre-flight, restart one program, switch profile). In Stream Deck, use *System › Website* with *Access in background*, so the button doesn't open a browser tab. The addresses contain a secret code, which the page hides so it's safe to show on stream (**Copy** still copies the whole address); if one leaks, press **Make new addresses** and the old ones stop working. Since these addresses act on a simple visit, don't open them in a browser window yourself.
 - **Quitting Stagehand closes nothing.** It also never closes programs when it quits or when Windows shuts down.
 - **Which programs it knows about:** the ones in the profile you picked, plus a collapsed *Other programs* list for the rest. Switched-off programs are never started.
@@ -110,20 +110,39 @@ Data lives in `%APPDATA%\Kosmik Stagehand`:
 
 ### Run from source
 
-You need Rust (stable) and Node.js for the installer step.
+On Windows, install [Rust](https://rustup.rs/) and the Visual Studio C++ Build Tools. Quit any running copy of Stagehand first so port 7431 is free. From the repository root:
 
-```
+```powershell
 cd app
-cargo test        # the whole test suite
-cargo run         # the tray app, page opens in your browser
-cargo run -- --headless   # no tray, just the server (development and checks)
+cargo test                 # the whole test suite
+cargo run                  # the tray app; the page opens in your browser
+cargo run -- --headless    # just the local server, no tray and no hotkeys; Ctrl+C stops it
 ```
 
-Building the installer, exactly as the release workflow does:
+While working on the page, set `SH_PUBLIC_DIR` to the `public` folder and reload the browser to see changes, with no rebuild. The page is plain JavaScript with no build step.
 
-```
-cd app
-npx --yes @tauri-apps/cli@2 build
+### Releases
+
+To build the installer the way the release workflow does, run this from `app/` (it needs Node.js for `npx`):
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY = "$HOME\.tauri\kosmik-voice.key"
+npx --yes @tauri-apps/cli@2 build   # installer in app/target/release/bundle/nsis/
 ```
 
-That needs `TAURI_SIGNING_PRIVATE_KEY` (the contents of the update signing key, shared with Kosmik Voice and Kosmik Layouts) so installed copies accept the update. Pushing a tag `v<version>` that matches `app/Cargo.toml` builds, tests, signs and publishes the release, together with the `latest.json` the updater reads.
+Pushing a `v*` tag that matches the version in `app/Cargo.toml` tests, builds and signs the installer on GitHub and publishes it with `latest.json` as a release (`.github/workflows/release.yml`); installed apps offer it from then on. The signing key lives outside the repository (`~/.tauri/kosmik-voice.key`, shared with Kosmik Voice and Kosmik Layouts, also the repository secret `TAURI_SIGNING_PRIVATE_KEY`). Keep a backup: without it, installed copies can't be updated automatically.
+
+| Path | Role |
+|---|---|
+| `app/src/engine.rs` | Starting, watching and closing programs; what happens when OBS opens and closes |
+| `app/src/procs.rs`, `app/src/elevated.rs` | The Windows process list and launches; the administrator helper |
+| `app/src/server.rs` | The local server, its checks and the Stream Deck hooks |
+| `app/src/config.rs`, `app/src/presets.rs` | Settings and their validation; the built-in program presets |
+| `app/src/preflight.rs`, `app/src/browse.rs` | The pre-flight check; the *Browse…* file window |
+| `app/src/main.rs`, `app/src/hotkeys.rs`, `app/src/updates.rs` | Tray, hotkeys and the in-app updater |
+| `app/tauri.conf.json`, `app/windows/hooks.nsh` | Installer settings; uninstall removes the autostart entry |
+| `public/` | The control page, embedded in the app (`kosmik-ui.*` is shared with Kosmik Voice and Kosmik Layouts; keep all three copies identical) |
+
+## License
+
+[MIT](LICENSE) © 2026 Kosmik
