@@ -2,14 +2,17 @@
    kosmik-ui.css (shared with Kosmik Voice and Kosmik Layouts). Use its tokens only, so every look works. */
 
 /* ---------- top bar ---------- */
-.bar { gap: 14px; flex-wrap: wrap; }
-.bar #obs { min-width: 0; flex: 0 1 auto; max-width: 320px; }
-.bar .k-menu { margin-left: auto; }
+.bar { gap: 10px 14px; flex-wrap: wrap; }
+.bar #obs { min-width: 0; flex: 0 1 auto; max-width: 320px; margin-left: auto; }
 .bar button { white-space: nowrap; flex: none; }
-/* Narrow windows: keep every tab label on one line; the strip wraps as a whole before a word breaks. */
-@media (max-width: 480px) {
-  .bar .tabs { flex-wrap: wrap; }
-  .bar .tabs a { flex: none; white-space: nowrap; padding: 5px 8px; }
+/* Narrow windows: brand, OBS and the menu share the first row; the tabs take a full row of their own,
+   each label on one line (the strip wraps as a whole before a word breaks). */
+@media (max-width: 760px) {
+  .bar .brand { order: 0; }
+  .bar #obs { order: 1; }
+  .bar .k-menu { order: 2; }
+  .bar .tabs { order: 3; flex: 1 1 100%; flex-wrap: wrap; }
+  .bar .tabs a { flex: 1 0 auto; justify-content: center; white-space: nowrap; padding: 5px 8px; }
 }
 
 .layout {
@@ -25,6 +28,11 @@
 .field.has-error input { box-shadow: inset 0 0 0 1px var(--bad); }
 :root[data-ui="pixel"] .field.has-error input { box-shadow: inset 0 0 0 2px var(--bad); }
 .stack { display: grid; gap: 14px; }
+.field > .seg { justify-self: start; max-width: 100%; }
+.input-row { display: flex; gap: 8px; min-width: 0; }
+.input-row > input { flex: 1 1 auto; min-width: 0; }
+.input-row > button.browse { flex: none; white-space: nowrap; }
+:root[data-ui="pixel"] .input-row > button.browse { margin: 2px; padding: 3px 10px; }
 label.check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .msg { margin: 0; font-size: 13px; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -58,12 +66,19 @@ label.check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 
 /* Stream Deck: how-to, then one row per hook address (name, the address, Copy). */
 .hook-steps { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
-.hook-list { display: grid; }
+.hook-list { display: grid; container-type: inline-size; }
 .hook-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "label label" "url copy"; align-items: center; gap: 4px 8px; padding: 8px 0; border-top: 1px solid var(--line); }
 .hook-row:first-child { border-top: 0; }
 .hook-label { grid-area: label; font-weight: 600; overflow-wrap: anywhere; }
-.hook-row > input { grid-area: url; min-width: 0; }
+.hook-row > input, .hook-row > .hook-url { grid-area: url; min-width: 0; }
+.hook-url {
+  display: block; padding: 5px 10px; border-radius: var(--radius-sm); background: var(--sunken); color: var(--muted);
+  font: 12.5px/1.4 var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .hook-row > button { grid-area: copy; }
+@container (min-width: 620px) {
+  .hook-row { grid-template-columns: minmax(0, 18em) minmax(0, 1fr) auto; grid-template-areas: "label url copy"; gap: 12px; padding: 6px 0; }
+}
 .hook-renew { padding-top: 12px; border-top: 1px solid var(--line); }
 .hook-renew .hint { margin: 0; }
 
@@ -85,13 +100,36 @@ textarea:focus { outline: none; box-shadow: inset 0 0 0 1px var(--select), 0 0 0
 
 /* ---------- programs: profile bar, ordered list, presets ---------- */
 .profile-bar { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 14px; }
-.profile-bar > .field { flex: 1 1 220px; }
+.profile-bar > .field { flex: 0 1 360px; }
 .profile-actions { margin-top: 10px; }
 .app-list { list-style: none; margin: 0; padding: 0; counter-reset: app; }
 .app-row {
-  counter-increment: app; display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; align-items: center; gap: 6px 12px;
-  padding: 10px 0; border-top: 1px solid var(--line);
+  counter-increment: app; display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto auto; align-items: center; gap: 6px 12px;
+  padding: 10px 0; border-top: 1px solid var(--line); position: relative;
 }
+.drag-handle {
+  width: 14px; height: 22px; cursor: grab; border-radius: 3px; opacity: 0.55; touch-action: none;
+  background: radial-gradient(circle, var(--muted) 1.3px, transparent 1.6px) 0 0 / 7px 6px;
+}
+.drag-handle:hover { opacity: 1; }
+.app-row.is-dragging { opacity: 0.45; }
+.app-row.drop-before::after, .app-row.drop-after::after {
+  content: ""; position: absolute; left: 0; right: 0; height: 2px; background: var(--select); pointer-events: none;
+}
+.app-row.drop-before::after { top: -1px; }
+.app-row.drop-after::after { bottom: -1px; }
+/* "In <profile>": a chip that lights up when the active profile starts this program. */
+label.chip-toggle {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 14em; padding: 3px 10px 3px 7px; cursor: pointer;
+  border-radius: 999px; font: 600 12px var(--font); color: var(--muted); background: var(--sunken); box-shadow: inset 0 0 0 1px var(--line);
+}
+label.chip-toggle > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+label.chip-toggle:hover { color: var(--text); }
+label.chip-toggle:has(input:checked) { color: var(--select-text); background: color-mix(in srgb, var(--select) 14%, var(--sunken)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--select) 55%, var(--line)); }
+:root[data-ui="pixel"] label.chip-toggle { border-radius: 0; font: 700 12px var(--mono); }
+/* Delete on every row stays quiet until it's pointed at. */
+.app-row button.danger:not(:hover, :focus-visible) { --edge: var(--muted); --hair: var(--line-strong); color: var(--muted); }
+.admin-mark { width: 14px; height: 14px; flex: none; color: var(--warn); vertical-align: -2px; }
 .app-row:first-child { border-top: 0; }
 .app-row::before { content: counter(app); min-width: 1.6em; text-align: right; font: 600 12px var(--mono); color: var(--muted); }
 .app-row.is-off .app-main { opacity: 0.65; }
@@ -101,8 +139,16 @@ textarea:focus { outline: none; box-shadow: inset 0 0 0 1px var(--select), 0 0 0
 .app-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .app-row .actions { gap: 4px; }
 @media (max-width: 720px) {
-  .app-row { grid-template-columns: auto auto minmax(0, 1fr); }
-  .app-row > label.check, .app-row > .actions { grid-column: 3; }
+  .app-row { grid-template-columns: auto auto auto auto minmax(0, 1fr); }
+  .app-row > .app-main { grid-column: 3 / -1; }
+  .app-row > label.chip-toggle { grid-column: 3; }
+  .app-row > label.check { grid-column: 4; }
+  .app-row > .actions { grid-column: 5; justify-self: end; }
+}
+@media (max-width: 480px) {
+  .app-row > label.chip-toggle { grid-column: 3 / 5; justify-self: start; }
+  .app-row > label.check { grid-column: 3; grid-row: 3; }
+  .app-row > .actions { grid-column: 4 / -1; grid-row: 3; }
 }
 
 /* ---------- add and edit programs ---------- */
@@ -114,9 +160,15 @@ textarea:focus { outline: none; box-shadow: inset 0 0 0 1px var(--select), 0 0 0
 .dialog-heading { align-items: center; gap: 8px 16px; margin-bottom: 18px; }
 .dialog-heading h2 { overflow-wrap: anywhere; }
 .preset-grid, .program-fields, .program-options { display: grid; gap: 14px; }
-.preset-grid { grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); }
-button.preset-choice { display: grid; gap: 5px; align-content: center; min-height: 70px; min-width: 0; padding: 10px 14px; text-align: left; }
+#add > .hint { margin: 0 0 12px; }
+.preset-grid { grid-template-columns: repeat(auto-fill, minmax(min(150px, 100%), 1fr)); gap: 10px; }
+button.preset-choice { display: grid; gap: 4px; align-content: center; min-height: 62px; min-width: 0; padding: 9px 12px; text-align: left; overflow-wrap: anywhere; }
 .preset-choice > .hint { margin: 0; }
+button.preset-choice.is-custom { --hair: var(--accent); --edge: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--raised)); }
+button.preset-choice.is-custom > strong { color: var(--accent-text); }
+@media (min-width: 700px) {
+  .preset-grid { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+}
 .program-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); align-items: start; }
 .program-advanced { padding-top: 12px; border-top: 1px solid var(--line); }
 .program-advanced > summary { cursor: pointer; font-weight: 600; }
@@ -138,6 +190,13 @@ button.preset-choice { display: grid; gap: 5px; align-content: center; min-heigh
 #starter .hint, .chain-msg { margin: 0; }
 .starter-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; }
 .starter-controls > .field { flex: 0 1 240px; overflow-wrap: anywhere; }
+.starter-check { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.starter-check > .pill { max-width: 100%; }
+@media (max-width: 520px) {
+  .starter-controls > .field { flex: 1 1 100%; }
+  .starter-controls > .actions { flex: 1 1 100%; }
+  .starter-controls > .actions > button { flex: 1 1 0; }
+}
 /* OBS closed with "ask me": which programs would close, and the two answers. */
 .close-prompt {
   display: grid; gap: 8px; margin: 0; padding: 10px 14px; border-radius: var(--radius-sm);
@@ -147,11 +206,17 @@ button.preset-choice { display: grid; gap: 5px; align-content: center; min-heigh
 
 /* ---------- status board: one row per program ---------- */
 .board-list { list-style: none; margin: 0; padding: 0; }
+.board-count { margin: 0; font-variant-numeric: tabular-nums; }
 .board-row {
-  display: grid; grid-template-columns: minmax(160px, 1fr) minmax(160px, 1fr) minmax(240px, 1.15fr);
+  --rail: var(--line-strong);
+  display: grid; grid-template-columns: minmax(0, 15em) minmax(0, 1fr) auto;
   grid-template-areas: "id state actions" "msg msg msg";
-  align-items: center; gap: 6px 18px; padding: 12px 0; border-top: 1px solid var(--line);
+  align-items: center; gap: 6px 18px; padding: 11px 0 11px 12px; border-top: 1px solid var(--line);
+  box-shadow: inset 3px 0 0 var(--rail);
 }
+.board-row:is(.is-running, .is-skipped) { --rail: var(--ok); }
+.board-row:is(.is-starting, .is-closing) { --rail: var(--warn); }
+.board-row.is-failed { --rail: var(--bad); }
 .board-row:not(:has(.board-msg)) { grid-template-areas: "id state actions"; }
 .board-row:first-child { border-top: 0; }
 .board-row.is-failed .board-name { color: var(--bad); }
@@ -176,15 +241,17 @@ a.board-open:hover { background: color-mix(in srgb, var(--raised) 80%, var(--tex
 .board-empty { display: grid; gap: 10px; justify-items: start; }
 @media (max-width: 720px) {
   .board-row, .board-row:not(:has(.board-msg)) {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas: "id state" "msg msg" "actions actions";
   }
   .board-row:not(:has(.board-msg)) { grid-template-areas: "id state" "actions actions"; }
+  .board-state { justify-content: flex-end; }
   .board-actions { justify-content: flex-start; }
 }
 
 /* ---------- pre-flight: Check now, the summary, one row per item ---------- */
 .check-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.check-head:last-child { padding-bottom: 0; border-bottom: 0; }
 .check-summary { display: grid; gap: 2px; min-width: 0; }
 .check-summary .hint { margin: 0; }
 .check-total { font-weight: 600; font-size: 15px; }
