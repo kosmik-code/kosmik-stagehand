@@ -33,14 +33,14 @@ Prefer running it from the source code with Rust? See [Run from source](#run-fro
 
 ## Set it up
 
-1. **Add your programs.** On the **Programs** tab, select **Add program**, then pick a preset or enter your own program's name and executable. Stagehand fills in the executable for installations it recognizes. Select **Add** to save the program to the active profile.
+1. **Add your programs.** On the **Programs** tab, select **Add program**, then pick a preset or enter your own program's name and executable (**Browse…** opens Windows' file window). Stagehand fills in the executable for installations it recognizes. Select **Add** to save the program to the active profile. The **In <profile>** chip on each program says whether the active profile starts it.
 2. **Say when each one is ready.** Under **Advanced options**, choose what to wait for:
    - **The process is up** (the usual choice)
    - **A port answers** (for example Streamer.bot's WebSocket port)
    - **A web address answers** (for the Kosmik pages)
    - **A few seconds** (for programs with no better signal)
 
-   Each has a time limit. The next program starts when this one is ready, or when it gives up. Use the arrows to change the order.
+   Each has a time limit. The next program starts when this one is ready, or when it gives up. Drag a program by its handle, or use the arrows, to change the order.
 3. **Let it open OBS too, if you like.** Under **Settings**, set the OBS program. Then the tray's *Start everything* opens OBS first and starts the rest when OBS is up.
 4. **Choose what happens when OBS closes.** Under **Settings**: leave everything running, close the programs Stagehand opened, or ask me. Any program can override this.
 5. **Optionally, add profiles.** A profile is a set of programs. Keep *Stream* for everything and add, say, *Recording only* with the programs you need for that.
@@ -57,7 +57,7 @@ Prefer running it from the source code with Rust? See [Run from source](#run-fro
 - **Stagehand never edits other programs' settings or files.**
 - **The pre-flight check never changes anything.** It looks at OBS, its WebSocket server, Discord, free disk space, the internet and your programs. It reads only whether the OBS WebSocket server is on and on which port; the password is never read.
 - **Hotkeys:** **Ctrl+Alt+Shift+S** starts everything. *Stop all* and *Next profile* are off until you set them, on the **Settings** tab, where you can also change or turn off *Start everything*. A Stream Deck's *Hotkey* action can press them.
-- **Stream Deck hooks:** the **Settings** tab lists a web address per action (start everything, start the programs, stop all, pre-flight, restart one program, switch profile). In Stream Deck, use *System › Website* with *Access in background*, so the button doesn't open a browser tab. The addresses contain a secret code; if one leaks, press **Make new addresses** and the old ones stop working. Since these addresses act on a simple visit, don't open them in a browser window yourself.
+- **Stream Deck hooks:** the **Settings** tab lists a web address per action (start everything, start the programs, stop all, pre-flight, restart one program, switch profile). In Stream Deck, use *System › Website* with *Access in background*, so the button doesn't open a browser tab. The addresses contain a secret code, which the page hides so it's safe to show on stream (**Copy** still copies the whole address); if one leaks, press **Make new addresses** and the old ones stop working. Since these addresses act on a simple visit, don't open them in a browser window yourself.
 - **Quitting Stagehand closes nothing.** It also never closes programs when it quits or when Windows shuts down.
 - **Which programs it knows about:** the ones in the profile you picked, plus a collapsed *Other programs* list for the rest. Switched-off programs are never started.
 - **Settings** live in `%APPDATA%\Kosmik Stagehand`. Uninstalling keeps them unless you tick *Delete the application data*.

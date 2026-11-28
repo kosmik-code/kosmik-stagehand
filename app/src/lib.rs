@@ -1,6 +1,7 @@
 //! Kosmik Stagehand backend: watches for OBS, starts the stream software in order, and serves the
 //! control page. The tray app (main.rs) is a thin shell around `start`.
 
+pub mod browse;
 pub mod config;
 pub mod elevated;
 pub mod engine;

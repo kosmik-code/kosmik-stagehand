@@ -307,6 +307,16 @@ impl AppState {
             ("POST", ["start", "programs"]) => self.started(self.engine.start_programs()),
             // Read-only: answers the result itself ({ran_at_ms, items}), also kept as state.preflight.
             ("POST", ["preflight"]) => Ok(json_reply(200, &self.preflight().await)),
+            // Windows' Open dialog for a program file: { current, title } -> { path } (null = cancelled).
+            ("POST", ["browse"]) => {
+                let body = read_json(req).await?;
+                let text = |k: &str| body[k].as_str().unwrap_or("").chars().take(1024).collect::<String>();
+                match crate::browse::pick_program(text("current"), text("title")).await {
+                    Ok(path) => Ok(json_reply(200, &json!({ "path": path }))),
+                    Err(crate::browse::BrowseError::Busy) => Err(HttpError::new(409, "browse_busy")),
+                    Err(crate::browse::BrowseError::Failed) => Err(HttpError::new(500, "browse_failed")),
+                }
+            }
             // The hook addresses hold the secret token: only for the page (no CORS, so another site
             // can't read the answer), never in the state.
             ("GET", ["hooks"]) => Ok(json_reply(200, &self.hooks_view())),

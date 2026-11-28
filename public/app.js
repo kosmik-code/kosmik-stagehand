@@ -232,9 +232,10 @@ const unquote = (s) => String(s ?? "").trim().replace(/^"(.*)"$/, "$1").trim();
 
 function field(id, label, control, hint, errs) {
   const msgs = errs?.[id] ?? [];
-  control.id ||= `f-${id.replace(/\./g, "-")}`;
+  const input = control.matches("input, select, textarea") ? control : control.querySelector("input, select, textarea") ?? control;
+  input.id ||= `f-${id.replace(/\./g, "-")}`;
   return h("div", { class: `field${msgs.length ? " has-error" : ""}`, "data-field": id },
-    h("label", { for: control.id, text: label }),
+    h("label", { for: input.id, text: label }),
     control,
     hint ? h("span", { class: "hint", text: hint }) : null,
     ...msgs.map((m) => h("span", { class: "hint tone-bad", text: m })));
@@ -257,6 +258,37 @@ function radios(name, label, options, value, onchange) {
     h("label", {}, h("input", { type: "radio", name, value: v, checked: v === value, onchange: () => onchange(v) }), text)));
 }
 
+/** A path box with "Browse…": Windows' Open dialog (shown by the app), starting at the current path. */
+function withBrowse(input, titleKey, onPick) {
+  const button = h("button", { type: "button", class: "browse", text: t("browse.button"), onclick: async () => {
+    button.disabled = true;
+    try {
+      const { path } = await api("/api/browse", "POST", { current: unquote(input.value), title: t(titleKey) });
+      if (path) {
+        input.value = path;
+        onPick(path);
+      }
+    } catch (e) {
+      toast(t(e?.status === 409 ? "browse.busy" : "browse.failed"), "bad");
+    } finally {
+      button.disabled = false;
+      input.focus();
+    }
+  } });
+  return h("div", { class: "input-row" }, input, button);
+}
+
+/** "C:\…\Streamer.bot.exe" -> "Streamer.bot". */
+const fileStem = (path) => path.split(/[\\/]/).pop().replace(/\.exe$/i, "");
+
+/** The shield shown next to programs that start as administrator. */
+function adminMark() {
+  const label = t("board.admin");
+  return h("svg:svg", { class: "admin-mark", viewBox: "0 0 16 16", role: "img", "aria-label": label },
+    h("svg:title", { text: label }),
+    h("svg:path", { d: "M8 1.2 2.6 3.3v4.1c0 3.2 2.2 5.9 5.4 7.1 3.2-1.2 5.4-3.9 5.4-7.1V3.3z", fill: "currentColor" }));
+}
+
 function errorBox(msgs) {
   return msgs?.length ? h("div", { class: "errors", role: "alert" }, ...msgs.map((m) => h("p", { class: "msg tone-bad", text: m }))) : null;
 }
@@ -264,7 +296,7 @@ function errorBox(msgs) {
 /** Rebuilds a box and puts the focus back on the control that had it (by data-key). */
 function rebuild(box, ...kids) {
   const key = box.contains(document.activeElement) ? document.activeElement.dataset.key : null;
-  box.replaceChildren(...kids);
+  box.replaceChildren(...kids.filter((k) => k != null && k !== false));
   if (key) box.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
 }
 
@@ -330,7 +362,9 @@ function renderStarter(cfg, eng, force) {
   const busy = boardBusy(eng);
   const locked = busy || acting;
   const active = activeProfile(cfg);
-  const sig = JSON.stringify([eng.chain, busy, acting, prompt, cfg.apps.map((a) => [a.id, a.name]), cfg.profiles.map((p) => [p.id, p.name]), active.id, getLanguage()]);
+  const pf = S.preflight;
+  const sig = JSON.stringify([eng.chain, busy, acting, prompt, cfg.apps.map((a) => [a.id, a.name]), cfg.profiles.map((p) => [p.id, p.name]), active.id,
+    pf?.ran_at_ms, pf?.items?.map((i) => i.status), checking, getLanguage()]);
   if (sig === starterSig && !force) return;
   starterSig = sig;
   const name = (id) => cfg.apps.find((a) => a.id === id)?.name ?? id;
@@ -361,8 +395,23 @@ function renderStarter(cfg, eng, force) {
       h("div", { class: "actions" },
         h("button", { type: "button", class: "primary", "data-key": "start-all", disabled: locked, text: t("status.startAll"), onclick: () => start("/api/start/everything", "start-all") }),
         h("button", { type: "button", "data-key": "start-programs", disabled: locked, text: t("status.startPrograms"), onclick: () => start("/api/start/programs", "start-programs") }))),
+    starterCheck(pf),
     note ? h("p", { class: "hint", role: "status", text: note }) : null,
     why ? h("p", { class: "msg tone-bad chain-msg", role: "alert", text: has(`chain.msg.${why}`) ? t(`chain.msg.${why}`) : why }) : null);
+}
+
+/** "Pre-flight: All good · Last checked 5 min ago [Check now]", so the check is in sight before going live. */
+function starterCheck(r) {
+  const items = r?.items ?? [];
+  const look = items.filter((i) => i.status !== "pass").length;
+  const tone = checking ? null : !r ? "warn" : items.some((i) => i.status === "fail") ? "bad" : look ? "warn" : "ok";
+  const text = checking ? t("check.running") : !r ? t("status.checkNever")
+    : !look ? t("check.allGood") : t(look === 1 ? "check.lookOne" : "check.lookMany", { n: look });
+  return h("div", { class: "starter-check" },
+    h("span", { class: `pill${tone ? ` tone-${tone}` : ""}`, role: "status" }, h("span", { class: "pill-text", text: `${t("tab.check")}: ${text}` })),
+    r && !checking ? h("span", { class: "hint", id: "starter-check-ago", "data-ran": String(r.ran_at_ms), text: agoText(r.ran_at_ms) }) : null,
+    h("button", { type: "button", class: "small", "data-key": "starter-check", disabled: checking, text: t("check.now"), onclick: runCheck }),
+    look && !checking ? h("a", { href: "#check", text: t("status.checkDetails") }) : null);
 }
 
 async function switchProfile(id) {
@@ -390,11 +439,15 @@ function renderRows(cfg, eng, force) {
   const busy = boardBusy(eng);
   const locked = busy || acting;
   const { active, main, others } = boardLists(cfg, eng);
-  const rowSig = (r) => [r.app.id, r.app.name, r.app.enabled, r.app.open_url, r.inProfile, r.run.state, r.run.pid, r.run.since_ms, r.run.message];
+  const rowSig = (r) => [r.app.id, r.app.name, r.app.enabled, r.app.run_as_admin, r.app.open_url, r.inProfile, r.run.state, r.run.pid, r.run.since_ms, r.run.message];
   const sig = JSON.stringify([main.map(rowSig), others.map(rowSig), locked, active.name, cfg.apps.length, getLanguage()]);
   if (sig === boardSig && !force) return;
   boardSig = sig;
   announce([...main, ...others]);
+  const up = main.filter((r) => r.run.state === "running" || r.run.state === "skipped").length;
+  const count = $("#board-count");
+  count.textContent = main.length ? t("board.count", { up, total: main.length }) : "";
+  count.className = `hint board-count${main.length && up === main.length ? " tone-ok" : ""}`;
   const row = (r) => boardRow(r, locked, active.name);
   rebuildBoard($("#board"),
     main.length
@@ -428,6 +481,7 @@ function boardRow({ app: a, run: r, inProfile }, locked, profile) {
   return h("li", { class: `board-row is-${r.state}` },
     h("div", { class: "board-id" },
       h("strong", { class: "board-name", text: a.name }),
+      a.run_as_admin ? adminMark() : null,
       tag ? h("span", { class: "badge board-tag", text: tag }) : null),
     h("div", { class: "board-state" },
       h("span", { class: `badge${tone ? ` tone-${tone}` : ""}`, role: "status", text: t(`run.${r.state}`) }),
@@ -462,6 +516,8 @@ function updateSince() {
     const text = sinceText(Number(el.dataset.since));
     if (el.textContent !== text) el.textContent = text;
   });
+  const ago = $("#starter-check-ago");
+  if (ago) ago.textContent = agoText(Number(ago.dataset.ran));
 }
 
 /** Reads out state changes (the rows are rebuilt, so their own status text isn't announced reliably). */
@@ -677,6 +733,52 @@ function waitText(w) {
   return t(`programs.wait.${w.kind}`, { value: w.value });
 }
 
+/** Index of the row being dragged (null = no drag). */
+let dragFrom = null;
+
+function clearDrop() {
+  document.querySelectorAll(".app-row.drop-before, .app-row.drop-after").forEach((el) => el.classList.remove("drop-before", "drop-after"));
+}
+
+/** Drag by the handle: the row shows where it would land; dropping moves it there (↑ ↓ stay for the keyboard). */
+function dragRow(li, a, i) {
+  const after = (e) => {
+    const r = li.getBoundingClientRect();
+    return e.clientY > r.top + r.height / 2;
+  };
+  li.addEventListener("dragstart", (e) => {
+    dragFrom = i;
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", a.name);
+    li.classList.add("is-dragging");
+  });
+  li.addEventListener("dragend", () => {
+    dragFrom = null;
+    li.draggable = false;
+    li.classList.remove("is-dragging");
+    clearDrop();
+  });
+  li.addEventListener("dragover", (e) => {
+    if (dragFrom == null) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    const below = after(e);
+    if (li.classList.contains(below ? "drop-after" : "drop-before")) return;
+    clearDrop();
+    li.classList.add(below ? "drop-after" : "drop-before");
+  });
+  li.addEventListener("drop", (e) => {
+    if (dragFrom == null) return;
+    e.preventDefault();
+    const gap = i + (after(e) ? 1 : 0);
+    const to = gap > dragFrom ? gap - 1 : gap;
+    const from = S.config.apps[dragFrom];
+    clearDrop();
+    if (from && to !== dragFrom) moveApp(from, to);
+  });
+  return li;
+}
+
 function renderAppList(cfg) {
   const box = $("#programs");
   const active = activeProfile(cfg);
@@ -684,19 +786,26 @@ function renderAppList(cfg) {
   const last = cfg.apps.length - 1;
   rebuild(box,
     h("p", { class: "hint rule", text: t("programs.order") + " " + t("programs.boxes", { profile: active.name }) }),
-    h("ol", { class: "app-list" }, ...cfg.apps.map((a, i) =>
-      h("li", { class: `app-row${a.enabled ? "" : " is-off"}` },
-        h("input", { type: "checkbox", "data-key": `in:${a.id}`, checked: active.apps.includes(a.id), title: t("programs.inProfile", { name: a.name, profile: active.name }), "aria-label": t("programs.inProfile", { name: a.name, profile: active.name }), onchange: (e) => setMembership(a.id, e.target.checked) }),
+    h("ol", { class: "app-list" }, ...cfg.apps.map((a, i) => {
+      const li = h("li", { class: `app-row${a.enabled ? "" : " is-off"}` });
+      li.append(
+        h("span", { class: "drag-handle", "aria-hidden": "true", title: t("programs.drag"),
+          onpointerdown: () => (li.draggable = true), onpointerup: () => (li.draggable = false) }),
         h("div", { class: "app-main" },
-          h("strong", { class: "app-name" }, a.name, a.enabled ? null : h("span", { class: "badge", text: t("programs.off") })),
+          h("strong", { class: "app-name" }, a.name, a.run_as_admin ? adminMark() : null, a.enabled ? null : h("span", { class: "badge", text: t("programs.off") })),
           h("span", { class: "hint mono app-path", title: a.path || null, text: a.path || t("programs.noPath") }),
           h("span", { class: "hint", text: waitText(a.wait) })),
+        h("label", { class: "chip-toggle", title: t("programs.inProfile", { name: a.name, profile: active.name }) },
+          h("input", { type: "checkbox", "data-key": `in:${a.id}`, checked: active.apps.includes(a.id), "aria-label": t("programs.inProfile", { name: a.name, profile: active.name }), onchange: (e) => setMembership(a.id, e.target.checked) }),
+          h("span", { text: t("programs.inChip", { profile: active.name }) })),
         h("label", { class: "check" }, h("input", { type: "checkbox", "data-key": `on:${a.id}`, checked: a.enabled, onchange: (e) => setEnabled(a, e.target.checked) }), t("programs.on")),
         h("div", { class: "actions" },
           h("button", { type: "button", class: "small", "data-key": `up:${a.id}`, text: "↑", title: t("programs.up"), "aria-label": t("programs.upAria", { name: a.name }), disabled: i === 0, onclick: () => moveApp(a, i - 1) }),
           h("button", { type: "button", class: "small", "data-key": `down:${a.id}`, text: "↓", title: t("programs.down"), "aria-label": t("programs.downAria", { name: a.name }), disabled: i === last, onclick: () => moveApp(a, i + 1) }),
           h("button", { type: "button", class: "small", "data-key": `edit:${a.id}`, text: t("programs.edit"), onclick: (e) => openEdit(a.id, e.currentTarget) }),
-          h("button", { type: "button", class: "small danger", "data-key": `del:${a.id}`, text: t("programs.delete"), onclick: () => deleteApp(a) }))))));
+          h("button", { type: "button", class: "small danger", "data-key": `del:${a.id}`, text: t("programs.delete"), onclick: () => deleteApp(a) })));
+      return dragRow(li, a, i);
+    })));
 }
 
 async function setMembership(id, on) {
@@ -741,7 +850,7 @@ function renderAdd() {
   rebuild($("#add"),
     h("p", { class: "hint", text: t("add.hint") }),
     h("div", { class: "preset-grid" },
-      h("button", { type: "button", class: "preset-choice", "data-key": "add-custom", onclick: () => openNew() },
+      h("button", { type: "button", class: "preset-choice is-custom", "data-key": "add-custom", onclick: () => openNew() },
         h("strong", { text: t("add.custom") }), h("span", { class: "hint", text: t("add.customHint") })),
       ...presets.map((p) =>
         h("button", { type: "button", class: "preset-choice", "data-key": `add:${p.key}`, onclick: () => openNew(p) },
@@ -824,7 +933,13 @@ function renderEdit() {
     } },
       h("div", { class: "program-fields" },
         field("name", t("edit.name"), text("name", { maxlength: "60", autocomplete: "off" }), null, errs),
-        field("path", t("edit.path"), text("path", { class: "mono-input", spellcheck: "false", placeholder: "C:\\…\\program.exe" }), t("edit.pathHint"), errs),
+        field("path", t("edit.path"), withBrowse(text("path", { class: "mono-input", spellcheck: "false", placeholder: "C:\\…\\program.exe" }), "browse.title", (path) => {
+          d.path = path;
+          if (!d.name.trim()) {
+            d.name = fileStem(path).slice(0, 60);
+            $("#f-name").value = d.name;
+          }
+        }), t("edit.pathHint"), errs),
         checkField(t("edit.enabled"), d.enabled, (v) => (d.enabled = v), t("edit.enabledHint")),
         checkField(t("edit.admin"), d.run_as_admin, (v) => (d.run_as_admin = v), t("edit.adminHint"))),
       h("details", { class: "program-advanced", open: advancedErrors || box.querySelector(".program-advanced")?.open },
@@ -941,6 +1056,7 @@ function checkRow(i) {
 async function runCheck() {
   checking = true;
   renderCheck(true);
+  renderBoard(true);
   try {
     const result = await api("/api/preflight", "POST", {});
     if (S) S.preflight = result;
@@ -948,9 +1064,10 @@ async function runCheck() {
     toast(errorText(e), "bad");
   } finally {
     checking = false;
+    renderBoard(true);
     const lost = !document.activeElement || document.activeElement === document.body;
     renderCheck(true);
-    if (lost) $("#checks [data-key='check-now']")?.focus();
+    if (lost && tab === "check") $("#checks [data-key='check-now']")?.focus();
   }
 }
 
@@ -992,7 +1109,7 @@ function renderSettings(force = false) {
       saveSettings(d);
     } },
       h("h3", { text: "OBS" }),
-      field("obs.path", t("settings.obsPath"), text("obs.path", { class: "mono-input", spellcheck: "false", placeholder: "C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe" }), t("settings.obsPathHint"), errs),
+      field("obs.path", t("settings.obsPath"), withBrowse(text("obs.path", { class: "mono-input", spellcheck: "false", placeholder: "C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe" }), "browse.titleObs", (path) => set("obs.path", path)), t("settings.obsPathHint"), errs),
       field("obs.args", t("settings.obsArgs"), args, t("settings.obsArgsHint"), errs),
       h("div", { class: "field", "data-field": "obs.on_close" },
         h("span", { class: "label", text: t("settings.onClose") }),
@@ -1039,17 +1156,22 @@ async function loadHooks() {
   renderHooks(true);
 }
 
-/** Copies an address; when the browser won't, it's selected so Ctrl+C does it. */
-async function copyHook(url, input) {
+/** Copies an address; when the browser won't, the whole address is shown selected so Ctrl+C does it. */
+async function copyHook(url, label, shown) {
   try {
     await navigator.clipboard.writeText(url);
     toast(t("hooks.copied"));
   } catch {
+    const input = h("input", { type: "text", readonly: true, class: "mono-input", spellcheck: "false", value: url, "aria-label": label, "data-key": shown.dataset.key });
+    if (shown.isConnected) shown.replaceWith(input);
     input.focus();
     input.select();
     toast(t("hooks.copyManual"), "warn");
   }
 }
+
+/** The address without its secret: ".../hook/…/start-everything". */
+const maskedHook = (url) => url.replace(/\/hook\/[^/]+\//, "/hook/…/");
 
 async function renewHooks() {
   if (!confirm(t("hooks.confirmNew"))) return;
@@ -1063,11 +1185,11 @@ async function renewHooks() {
 }
 
 function hookRow(label, url, key) {
-  const input = h("input", { type: "text", readonly: true, class: "mono-input", spellcheck: "false", value: url, "aria-label": label, "data-key": `url:${key}`, onfocus: (e) => e.target.select() });
+  const shown = h("code", { class: "hook-url", "data-key": `url:${key}`, text: maskedHook(url) });
   return h("div", { class: "hook-row" },
     h("span", { class: "hook-label", text: label }),
-    input,
-    h("button", { type: "button", class: "small", "data-key": `copy:${key}`, text: t("hooks.copy"), "aria-label": t("hooks.copyAria", { name: label }), onclick: () => copyHook(url, input) }));
+    shown,
+    h("button", { type: "button", class: "small", "data-key": `copy:${key}`, text: t("hooks.copy"), "aria-label": t("hooks.copyAria", { name: label }), onclick: () => copyHook(url, label, shown) }));
 }
 
 /** How to set up a key, one address per action (programs and profiles come from the config), and new addresses. */
@@ -1080,6 +1202,7 @@ function renderHooks(force = false) {
   const intro = [
     h("p", { class: "hint rule", text: t("hooks.intro") }),
     h("ol", { class: "hook-steps" }, ...["hooks.step1", "hooks.step2", "hooks.step3"].map((k) => h("li", { text: t(k) }))),
+    h("p", { class: "hint", text: t("hooks.masked") }),
   ];
   if (!hooks?.base) return rebuild($("#hooks"), h("div", { class: "stack" }, ...intro, h("p", { class: "empty", text: t("hooks.loading") })));
   const list = (rows) => h("div", { class: "hook-list" }, ...rows);
