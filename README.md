@@ -143,6 +143,10 @@ Pushing a `v*` tag that matches the version in `app/Cargo.toml` tests, builds an
 | `app/tauri.conf.json`, `app/windows/hooks.nsh` | Installer settings; uninstall removes the autostart entry |
 | `public/` | The control page, embedded in the app (`kosmik-ui.*` is shared with Kosmik Voice and Kosmik Layouts; keep all three copies identical) |
 
+## Support
+
+Kosmik Stagehand is free, with nothing locked behind a donation. If you enjoy it and want to contribute something, there's a [Ko-fi](https://ko-fi.com/kosmikgg).
+
 ## License
 
 [MIT](LICENSE) © 2026 Kosmik
