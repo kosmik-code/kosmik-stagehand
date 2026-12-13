@@ -1,6 +1,6 @@
 [package]
 name = "kosmik-stagehand"
-version = "0.2.1"
+version = "0.2.2"
 description = "Starts your stream software safely when OBS opens"
 authors = ["Kosmik"]
 license = "MIT"
