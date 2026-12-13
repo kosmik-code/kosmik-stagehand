@@ -13,6 +13,8 @@ You open OBS, and Stagehand starts the rest: Streamer.bot, Speaker.bot, StreamLi
 - **Your choice when OBS closes:** leave everything open, close what Stagehand opened, or ask you.
 - **Administrator launches** for programs that need them, such as StreamLinkr.
 - **Profiles** for different setups (streaming, recording only, testing), switchable from the page, the tray or a hotkey, and **Stream Deck hooks** so one button does it.
+- **Web pages too.** A profile can open pages after its programs, such as your Twitch dashboard or the chat pop-out.
+- **Skip once.** Opening OBS just to fix a scene? Tick *Don't start the programs next time OBS opens* in the tray or on the page.
 
 The page is in Spanish or English and comes in three looks (Studio, Daylight, Pixel), shared with [Kosmik Voice](https://github.com/kosmik-code/kosmik-voice) and [Kosmik Layouts](https://github.com/kosmik-code/kosmik-layouts).
 
@@ -42,11 +44,14 @@ It's tiny: about a 2.5 MB download, and a few MB of memory while it waits in the
 3. **Let it open OBS too, if you like.** Under **Settings**, set the OBS program. Then the tray's *Start everything* opens OBS first and starts the rest when OBS is up.
 4. **Choose what happens when OBS closes.** Under **Settings**: *Leave everything running*, *Close the programs Stagehand started*, or *Ask me* (the page asks, and if you don't answer, they stay open). Any program can choose otherwise in its own settings.
 5. **Optionally, add profiles.** A profile is a set of programs. Keep *Stream* for everything and add, say, *Recording only* with the programs you need for that.
+6. **Optionally, add pages.** Under the program list, **Pages to open** takes one web address per line (`https://` only). They open in your default browser after the profile's programs, when OBS opens or you press *Start everything*.
 
 Then run the **Pre-flight** check once, and open OBS: the status board shows each program starting.
 
 ## Good to know
 
+- **Skipping one OBS session.** *Don't start the programs next time OBS opens* (tray menu or Status tab) lets the next OBS opening pass without starting anything, then switches itself off. It isn't saved, so quitting Stagehand also clears it.
+- **Programs that also start with Windows.** If a program is set to start with Windows by itself, the pre-flight check warns you, since Stagehand would start it anyway. The Kosmik Voice and Kosmik Layouts presets start them with `--autostart`, so they go straight to the tray without opening their page.
 - **Starting Stagehand while OBS is already open doesn't start anything.** Stagehand acts when OBS opens, or when you press *Start everything* / *Start the programs*. Nothing happens behind your back at launch.
 - **Automatic closing.** When OBS closes (or you press *Stop all*), Stagehand closes only what it opened during this OBS session, newest first.
 - **Closing a program.** Stagehand asks the program to close as if you clicked its X. If it's still running a few seconds later, or has no window (tray apps such as Kosmik Voice and Kosmik Layouts), Stagehand asks it to quit the way Windows does when you sign out. A program that is showing a question, such as "save changes?", is left for you to answer. If a program stays open, the status board offers a one-time **Force close…** with confirmation. **Force it closed if it doesn't close in time** is a separate per-program setting. Force-closing can lose unsaved changes.

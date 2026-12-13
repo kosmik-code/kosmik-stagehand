@@ -63,12 +63,12 @@ fn now_ms() -> u64 {
 pub async fn run(os: Arc<dyn Os>, settings: Preflight, apps: Vec<App>) -> Value {
     let list = os.clone();
     let looks = async {
-        let procs = tokio::task::spawn_blocking(move || list.processes()).await.unwrap_or_default();
+        let (procs, startup) = tokio::task::spawn_blocking(move || (list.processes(), list.startup_programs())).await.unwrap_or_default();
         let obs_open = procs.iter().any(|p| OBS_EXES.contains(&p.exe.as_str()));
         let ws = websocket(&*os, obs_open).await;
-        (procs, obs_open, ws)
+        (procs, startup, obs_open, ws)
     };
-    let ((procs, obs_open, ws), disk, net) = tokio::join!(looks, disk(os.clone(), &settings), internet(&*os));
+    let ((procs, startup, obs_open, ws), disk, net) = tokio::join!(looks, disk(os.clone(), &settings), internet(&*os));
     let mut items = vec![
         if obs_open { item("obs_running", "pass", "obs_open", None) } else { item("obs_running", "warn", "obs_closed", None) },
         ws,
@@ -76,7 +76,7 @@ pub async fn run(os: Arc<dyn Os>, settings: Preflight, apps: Vec<App>) -> Value 
         disk,
         net,
     ];
-    items.extend(programs(&procs, &apps));
+    items.extend(programs(&procs, &apps, &startup));
     let count = |s: &str| items.iter().filter(|i| i.status == s).count();
     let notes: Vec<String> = items.iter().filter(|i| i.status != "pass").map(|i| format!("{}: {}", i.id, i.reason)).collect();
     let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
@@ -93,14 +93,22 @@ fn discord(procs: &[Proc]) -> Item {
 }
 
 /// One item per program; running by the engine's rule (full path when readable, else the exe name).
-fn programs(procs: &[Proc], apps: &[App]) -> Vec<Item> {
+/// A program that also starts with Windows by itself (`startup`) is a warning: Stagehand then finds
+/// it already open, so it never closes it when OBS closes.
+fn programs(procs: &[Proc], apps: &[App], startup: &[String]) -> Vec<Item> {
     if apps.is_empty() {
         return vec![item("programs", "pass", "no_programs", None)];
     }
     apps.iter()
         .map(|a| {
             let detail = Some(json!({ "app": a.id, "name": a.name }));
-            if procs.iter().any(|p| is_program(p, &a.path)) { item("programs", "pass", "running", detail) } else { item("programs", "warn", "not_running", detail) }
+            if startup.iter().any(|s| crate::procs::same_path(s, &a.path)) {
+                item("programs", "warn", "starts_with_windows", detail)
+            } else if procs.iter().any(|p| is_program(p, &a.path)) {
+                item("programs", "pass", "running", detail)
+            } else {
+                item("programs", "warn", "not_running", detail)
+            }
         })
         .collect()
 }
@@ -552,6 +560,21 @@ mod tests {
         c.json(M::POST, "/api/profiles", Some(json!({ "name": "Empty" }))).await;
         c.json(M::POST, "/api/profiles/active", Some(json!({ "id": "empty" }))).await;
         assert_eq!(program_items(&run(&c).await), [json!({ "id": "programs", "status": "pass", "reason": "no_programs" })]);
+    }
+
+    #[tokio::test]
+    async fn programs_that_start_with_windows_by_themselves_are_a_warning() {
+        let (c, _obs) = healthy().await;
+        let one = add_app(&c, "One").await;
+        let two = add_app(&c, "Two").await;
+        c.fake.add("one.exe", Some(&one));
+        c.fake.set_startup(&[&one.to_uppercase(), r"D:\Elsewhere\two.exe"]);
+        let items = program_items(&run(&c).await);
+        assert_eq!(items, [
+            json!({ "id": "programs", "status": "warn", "reason": "starts_with_windows", "detail": { "app": "one", "name": "One" } }),
+            json!({ "id": "programs", "status": "warn", "reason": "not_running", "detail": { "app": "two", "name": "Two" } }),
+        ]);
+        let _ = two;
     }
 
     #[tokio::test]

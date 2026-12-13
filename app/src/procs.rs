@@ -53,6 +53,11 @@ pub trait Os: Send + Sync {
     /// Asks the process to quit the way Windows does when signing out (see `end_session`).
     fn end_session(&self, pid: u32) -> Quit<'_>;
     fn kill(&self, pid: u32, path: &str) -> bool;
+    /// Opens an http(s) address in the default browser.
+    fn open_page(&self, url: &str) -> bool;
+    /// The programs that start with Windows for this user (and aren't switched off in Task Manager),
+    /// by full path. Read-only.
+    fn startup_programs(&self) -> Vec<String>;
     fn port_open(&self, port: u16) -> Fut<'_>;
     fn url_ok<'a>(&'a self, url: &'a str) -> Fut<'a>;
     /// Where OBS keeps its settings (%APPDATA%\obs-studio). Only ever read, never written.
@@ -408,6 +413,64 @@ pub(crate) fn end_session(pid: u32) -> EndSession {
     out
 }
 
+/// HKCU\...\Run: what starts with Windows for this user. An entry switched off in Task Manager
+/// (StartupApproved, first byte odd) doesn't count.
+fn startup_programs() -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW};
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    let open = |path: &str| -> Option<HKEY> {
+        let mut key: HKEY = std::ptr::null_mut();
+        (unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(path).as_ptr(), 0, KEY_READ, &mut key) } == 0).then_some(key)
+    };
+    let Some(run) = open(RUN) else { return Vec::new() };
+    let approved = open(APPROVED);
+    let mut out = Vec::new();
+    for i in 0.. {
+        let mut name = [0u16; 512];
+        let mut name_len = name.len() as u32;
+        let mut data = [0u16; 2048];
+        let mut data_len = (data.len() * 2) as u32;
+        let mut kind = 0u32;
+        let r = unsafe { RegEnumValueW(run, i, name.as_mut_ptr(), &mut name_len, std::ptr::null(), &mut kind, data.as_mut_ptr().cast(), &mut data_len) };
+        if r == 259 {
+            break; // no more values
+        }
+        // REG_SZ (1) or REG_EXPAND_SZ (2); a value too big to read is skipped.
+        if r != 0 || !(kind == 1 || kind == 2) {
+            continue;
+        }
+        let mut flags = [0u8; 12];
+        let mut flags_len = flags.len() as u32;
+        let off = approved.is_some_and(|k| {
+            let read = unsafe { RegQueryValueExW(k, name.as_ptr(), std::ptr::null(), std::ptr::null_mut(), flags.as_mut_ptr(), &mut flags_len) };
+            read == 0 && flags_len > 0 && flags[0] % 2 == 1
+        });
+        let chars = (data_len as usize / 2).min(data.len());
+        let command = String::from_utf16_lossy(&data[..chars]);
+        if let Some(exe) = command_exe(command.trim_end_matches('\0')).filter(|_| !off) {
+            out.push(exe);
+        }
+    }
+    unsafe {
+        RegCloseKey(run);
+        if let Some(k) = approved {
+            RegCloseKey(k);
+        }
+    }
+    out
+}
+
+/// The program a command line runs: `"C:\a b\x.exe" --flag` or `C:\x.exe --flag` -> the .exe path.
+pub fn command_exe(command: &str) -> Option<String> {
+    let c = command.trim();
+    if let Some(rest) = c.strip_prefix('"') {
+        return rest.split('"').next().map(str::to_string).filter(|p| !p.is_empty());
+    }
+    let lower = c.to_ascii_lowercase();
+    lower.find(".exe").map(|i| c[..i + 4].to_string())
+}
+
 /// The real Windows calls.
 #[derive(Default)]
 pub struct WinOs {
@@ -483,6 +546,22 @@ impl Os for WinOs {
             CloseHandle(h);
             ok
         }
+    }
+
+    fn open_page(&self, url: &str) -> bool {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return false;
+        }
+        let (verb, target) = (wide("open"), wide(url));
+        // Above 32 means it worked.
+        unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) as isize > 32 }
+    }
+
+    fn startup_programs(&self) -> Vec<String> {
+        startup_programs()
     }
 
     fn port_open(&self, port: u16) -> Fut<'_> {
@@ -596,6 +675,9 @@ pub mod fake {
         /// Every close_windows, end_session and kill call, in order.
         closes: Vec<u32>,
         end_sessions: Vec<u32>,
+        /// Pages opened, in order, and what starts with Windows.
+        pages: Vec<String>,
+        startup: Vec<String>,
         kills: Vec<u32>,
         /// Pids showing "save changes?" after their close.
         asking: HashSet<u32>,
@@ -679,6 +761,14 @@ pub mod fake {
         /// Pids close_windows was called for.
         pub fn closes(&self) -> Vec<u32> {
             self.st().closes.clone()
+        }
+        /// Pages opened in the browser, in order.
+        pub fn pages(&self) -> Vec<String> {
+            self.st().pages.clone()
+        }
+        /// What starts with Windows from now on.
+        pub fn set_startup(&self, paths: &[&str]) {
+            self.st().startup = paths.iter().map(|p| p.to_string()).collect();
         }
         /// Pids end_session was called for.
         pub fn end_sessions(&self) -> Vec<u32> {
@@ -784,6 +874,15 @@ pub mod fake {
             let before = st.procs.len();
             st.procs.retain(|(_, p)| p.pid != pid || !p.path.as_deref().is_some_and(|p| same_path(p, path)));
             st.procs.len() < before
+        }
+
+        fn open_page(&self, url: &str) -> bool {
+            self.st().pages.push(url.to_string());
+            true
+        }
+
+        fn startup_programs(&self) -> Vec<String> {
+            self.st().startup.clone()
         }
 
         fn port_open(&self, port: u16) -> Fut<'_> {
@@ -942,6 +1041,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(sent >= 1 && asked.asked >= 1 && !asked.refused, "{sent} {asked:?}");
+    }
+
+    #[test]
+    fn finds_the_program_in_a_startup_command() {
+        assert_eq!(command_exe(r#""C:\Program Files\A\a.exe" --autostart"#).as_deref(), Some(r"C:\Program Files\A\a.exe"));
+        assert_eq!(command_exe(r"C:\Users\me\AppData\Local\Kosmik Voice\kosmik-voice.exe --autostart").as_deref(), Some(r"C:\Users\me\AppData\Local\Kosmik Voice\kosmik-voice.exe"));
+        assert_eq!(command_exe(r"C:\X\Y.EXE"), Some(r"C:\X\Y.EXE".into()));
+        assert_eq!(command_exe("rundll32 something"), None);
+        assert_eq!(command_exe(r#""""#), None);
+        // The real list reads without failing.
+        let _ = WinOs::default().startup_programs();
     }
 
     #[tokio::test]

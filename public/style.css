@@ -276,3 +276,6 @@ a.board-open:hover { background: color-mix(in srgb, var(--raised) 80%, var(--tex
 /* ---------- panels ---------- */
 [data-panel][hidden] { display: none; }
 .empty { color: var(--muted); margin: 0; }
+.skip-next { margin-top: 10px; }
+.pages-field { margin-top: 14px; }
+.pages-field .actions { margin-top: 6px; }

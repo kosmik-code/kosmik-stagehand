@@ -21,6 +21,7 @@ use tauri_plugin_opener::OpenerExt;
 struct Text {
     open: &'static str,
     start_all: &'static str,
+    skip_next: &'static str,
     profiles: &'static str,
     autostart: &'static str,
     quit: &'static str,
@@ -42,6 +43,7 @@ fn text() -> Text {
         Text {
             open: "Abrir Kosmik Stagehand",
             start_all: "Arrancar todo",
+            skip_next: "No arrancar los programas la próxima vez que se abra OBS",
             profiles: "Elegir perfil",
             autostart: "Iniciar con Windows",
             quit: "Salir",
@@ -55,6 +57,7 @@ fn text() -> Text {
         Text {
             open: "Open Kosmik Stagehand",
             start_all: "Start everything",
+            skip_next: "Don't start the programs next time OBS opens",
             profiles: "Choose profile",
             autostart: "Start with Windows",
             quit: "Quit",
@@ -293,10 +296,11 @@ fn main() {
             let open = MenuItem::with_id(app, "open", t.open, true, None::<&str>)?;
             let profiles = Submenu::with_id(app, "profiles", t.profiles, true)?;
             let start_all = MenuItem::with_id(app, "start-all", t.start_all, true, None::<&str>)?;
+            let skip_next = CheckMenuItem::with_id(app, "skip-next", t.skip_next, true, false, None::<&str>)?;
             let auto = CheckMenuItem::with_id(app, "autostart", t.autostart, true, launcher.is_enabled().unwrap_or(false), None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", t.quit, true, None::<&str>)?;
             let sep = || PredefinedMenuItem::separator(app);
-            let menu = Menu::with_items(app, &[&open, &start_all, &sep()?, &profiles, &sep()?, &auto, &quit])?;
+            let menu = Menu::with_items(app, &[&open, &start_all, &skip_next, &sep()?, &profiles, &sep()?, &auto, &quit])?;
             // An "Install update" line joins the top of this menu when there is one.
             let updates = updates::Updates::new(
                 app.handle().clone(),
@@ -333,6 +337,14 @@ fn main() {
             )?;
             watch_hotkeys(app.handle().clone(), hotkeys, bound);
             watch_profiles(menu_engine.clone(), profiles.clone());
+            // The tick follows the engine: the page can change it, and OBS opening clears it.
+            let (skip_engine, skip_item) = (started.engine.clone(), skip_next.clone());
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let _ = skip_item.set_checked(skip_engine.skip_next());
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            });
 
             TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().cloned().ok_or("no app icon")?)
@@ -361,6 +373,7 @@ fn main() {
                             open_page(app);
                         }
                     }
+                    "skip-next" => engine.set_skip_next(!engine.skip_next()),
                     "update" => updates.install(),
                     "autostart" => {
                         let l = app.autolaunch();

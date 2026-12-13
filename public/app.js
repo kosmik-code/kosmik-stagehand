@@ -364,7 +364,7 @@ function renderStarter(cfg, eng, force) {
   const active = activeProfile(cfg);
   const pf = S.preflight;
   const sig = JSON.stringify([eng.chain, busy, acting, prompt, cfg.apps.map((a) => [a.id, a.name]), cfg.profiles.map((p) => [p.id, p.name]), active.id,
-    pf?.ran_at_ms, pf?.items?.map((i) => i.status), checking, getLanguage()]);
+    pf?.ran_at_ms, pf?.items?.map((i) => i.status), checking, S.skip_next, getLanguage()]);
   if (sig === starterSig && !force) return;
   starterSig = sig;
   const name = (id) => cfg.apps.find((a) => a.id === id)?.name ?? id;
@@ -395,6 +395,10 @@ function renderStarter(cfg, eng, force) {
       h("div", { class: "actions" },
         h("button", { type: "button", class: "primary", "data-key": "start-all", disabled: locked, text: t("status.startAll"), onclick: () => start("/api/start/everything", "start-all") }),
         h("button", { type: "button", "data-key": "start-programs", disabled: locked, text: t("status.startPrograms"), onclick: () => start("/api/start/programs", "start-programs") }))),
+    h("label", { class: "check skip-next" },
+      h("input", { type: "checkbox", "data-key": "skip-next", checked: S.skip_next === true, onchange: (e) => setSkipNext(e.target.checked) }),
+      t("status.skipNext")),
+    S.skip_next ? h("p", { class: "msg tone-warn", role: "status", text: t("status.skipNextOn") }) : null,
     starterCheck(pf),
     note ? h("p", { class: "hint", role: "status", text: note }) : null,
     why ? h("p", { class: "msg tone-bad chain-msg", role: "alert", text: has(`chain.msg.${why}`) ? t(`chain.msg.${why}`) : why }) : null);
@@ -412,6 +416,15 @@ function starterCheck(r) {
     r && !checking ? h("span", { class: "hint", id: "starter-check-ago", "data-ran": String(r.ran_at_ms), text: agoText(r.ran_at_ms) }) : null,
     h("button", { type: "button", class: "small", "data-key": "starter-check", disabled: checking, text: t("check.now"), onclick: runCheck }),
     look && !checking ? h("a", { href: "#check", text: t("status.checkDetails") }) : null);
+}
+
+/** Skip the programs (once) the next time OBS opens: a test session. */
+async function setSkipNext(on) {
+  try {
+    await api("/api/skip-next", "POST", { on });
+  } catch (e) {
+    fail(e);
+  }
 }
 
 async function switchProfile(id) {
@@ -595,6 +608,8 @@ async function answerClose(close) {
 let presets = [];
 let programsSig = "";
 let profileMode = null; // null | "new" | "rename"
+let pagesDraft = null; // { id, text } while the pages box has unsaved typing
+let pagesErrors = [];
 let profileName = "";
 let profileErrors = [];
 /** { id (null = new), draft, errors } while a program is being edited. */
@@ -634,7 +649,7 @@ function renderPrograms(force = false) {
   const sig = JSON.stringify([cfg.apps, cfg.profiles, cfg.active_profile, profileMode, profileErrors, getLanguage()]);
   if (sig === programsSig && !force) return;
   // Nobody's typing is thrown away: the profile name box waits until it's closed.
-  if (profileMode && !force && $("#profiles").contains(document.activeElement)) return;
+  if ((profileMode || document.activeElement?.id === "profile-pages") && !force && $("#profiles").contains(document.activeElement)) return;
   programsSig = sig;
   renderProfiles(cfg);
   renderAppList(cfg);
@@ -681,7 +696,39 @@ function renderProfiles(cfg) {
         h("button", { type: "button", "data-key": "p-new", text: t("profiles.new"), onclick: () => openProfileName("new", "") }),
         h("button", { type: "button", "data-key": "p-rename", text: t("profiles.rename"), onclick: () => openProfileName("rename", active.name) }),
         h("button", { type: "button", class: "danger", "data-key": "p-delete", text: t("profiles.delete"), disabled: only, title: only ? t("err.profiles.last_profile") : null, onclick: () => deleteProfile(active) }))),
-    h("p", { class: "hint", text: t("profiles.hint", { name: active.name, count: active.apps.length, total: cfg.apps.length }) }));
+    h("p", { class: "hint", text: t("profiles.hint", { name: active.name, count: active.apps.length, total: cfg.apps.length }) }),
+    pagesField(active));
+}
+
+/** Web pages the profile opens once its programs have started: one address per line. */
+function pagesField(active) {
+  const saved = (active.pages ?? []).join("\n");
+  const text = pagesDraft?.id === active.id ? pagesDraft.text : saved;
+  const msgs = pagesErrors.map(errorMessage);
+  return h("div", { class: `field pages-field${msgs.length ? " has-error" : ""}` },
+    h("label", { for: "profile-pages", text: t("profiles.pages", { name: active.name }) }),
+    h("textarea", {
+      id: "profile-pages", "data-key": "profile-pages", rows: "3", spellcheck: "false", class: "mono-input", value: text,
+      placeholder: "https://dashboard.twitch.tv/\nhttps://www.twitch.tv/popout/…/chat",
+      oninput: (e) => (pagesDraft = { id: active.id, text: e.target.value }),
+    }),
+    ...msgs.map((m) => h("span", { class: "hint tone-bad", text: m })),
+    h("small", { class: "hint", text: t("profiles.pagesHint") }),
+    h("div", { class: "actions" }, h("button", { type: "button", class: "small", "data-key": "pages-save", text: t("common.save"), onclick: () => savePages(active) })));
+}
+
+async function savePages(active) {
+  const text = pagesDraft?.id === active.id ? pagesDraft.text : (active.pages ?? []).join("\n");
+  try {
+    await api(`/api/profiles/${enc(active.id)}`, "PUT", { pages: lines(text) });
+    pagesDraft = null;
+    pagesErrors = [];
+    toast(t("profiles.pagesSaved"));
+  } catch (e) {
+    if (!e.data?.errors) return fail(e);
+    pagesErrors = e.data.errors;
+  }
+  renderPrograms(true);
 }
 
 function openProfileName(mode, name) {

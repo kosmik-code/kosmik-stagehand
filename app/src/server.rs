@@ -170,6 +170,7 @@ impl AppState {
             "obs": self.engine.obs_view(),
             "engine": self.engine.view(),
             "close_prompt": self.engine.prompt_view(),
+            "skip_next": self.engine.skip_next(),
             "preflight": self.preflight.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         })
     }
@@ -305,6 +306,13 @@ impl AppState {
             }
             ("POST", ["start", "everything"]) => self.started(self.engine.start_everything()),
             ("POST", ["start", "programs"]) => self.started(self.engine.start_programs()),
+            // { on: bool }: skip the programs (once) the next time OBS opens.
+            ("POST", ["skip-next"]) => {
+                let body = read_json(req).await?;
+                let on = body.get("on").and_then(Value::as_bool).ok_or_else(|| HttpError::new(400, "on: invalid_type"))?;
+                self.engine.set_skip_next(on);
+                self.ok(200)
+            }
             // Read-only: answers the result itself ({ran_at_ms, items}), also kept as state.preflight.
             ("POST", ["preflight"]) => Ok(json_reply(200, &self.preflight().await)),
             // Windows' Open dialog for a program file: { current, title } -> { path } (null = cancelled).
@@ -359,6 +367,10 @@ impl AppState {
                                 p.apps.push(a);
                             }
                         }
+                    }
+                    if let Some(pages) = body.get("pages") {
+                        let list: Vec<String> = serde_json::from_value(pages.clone()).map_err(|_| ChangeError::Invalid(vec![format!("profile:{id}.pages: invalid_type")]))?;
+                        p.pages = list.iter().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect();
                     }
                     Ok(())
                 }))
@@ -711,7 +723,7 @@ pub mod tests {
         assert!(voice["found_path"].is_null() || voice["found_path"].as_str().unwrap().ends_with("kosmik-voice.exe"));
 
         let cfg = c.ok(M::POST, "/api/profiles", Some(json!({ "name": "Recording only" }))).await;
-        assert_eq!(cfg["profiles"][1], json!({ "id": "recording-only", "name": "Recording only", "apps": [] }));
+        assert_eq!(cfg["profiles"][1], json!({ "id": "recording-only", "name": "Recording only", "apps": [], "pages": [] }));
         c.ok(M::POST, "/api/profiles/active", Some(json!({ "id": "recording-only" }))).await;
         let cfg = c.ok(M::POST, "/api/apps", Some(json!({ "preset": "kosmik-voice" }))).await;
         let app = &cfg["apps"][0];
@@ -758,7 +770,10 @@ pub mod tests {
 
         c.ok(M::POST, "/api/profiles", Some(json!({ "name": "Testing" }))).await;
         let cfg = c.ok(M::PUT, "/api/profiles/testing", Some(json!({ "name": "Tests", "apps": ["two", "one", "two"] }))).await;
-        assert_eq!(cfg["profiles"][1], json!({ "id": "testing", "name": "Tests", "apps": ["two", "one"] }));
+        c.refused(M::PUT, "/api/profiles/testing", json!({ "pages": ["ftp://x"] }), 400, "profile:testing.pages: invalid_url").await;
+        let pages = c.ok(M::PUT, "/api/profiles/testing", Some(json!({ "pages": [" https://dashboard.twitch.tv/ ", ""] }))).await;
+        assert_eq!(pages["profiles"].as_array().unwrap().iter().find(|p| p["id"] == "testing").unwrap()["pages"], json!(["https://dashboard.twitch.tv/"]));
+        assert_eq!(cfg["profiles"][1], json!({ "id": "testing", "name": "Tests", "apps": ["two", "one"], "pages": [] }));
         let cfg = c.ok(M::DELETE, "/api/apps/two", None).await;
         assert_eq!(ids(&cfg), ["one", "three"]);
         assert_eq!(cfg["profiles"][0]["apps"], json!(["one", "three"]));

@@ -93,6 +93,8 @@ struct Inner {
     restarts: HashMap<String, u32>,
     /// "Ask me": what would be closed, until it is answered or OBS opens again.
     prompt: Option<Prompt>,
+    /// The next time OBS opens, the programs are not started (once; a test session). Not saved.
+    skip_next: bool,
 }
 
 struct Prompt {
@@ -684,6 +686,12 @@ impl Engine {
             drop(i);
             return log("OBS opened: Start everything goes on with the programs");
         }
+        if std::mem::take(&mut i.skip_next) {
+            // Also drops a run queued behind a start that is still going.
+            i.pending = false;
+            drop(i);
+            return log("OBS opened: the programs are not started this time (skip once was on)");
+        }
         if i.busy {
             let queued = std::mem::replace(&mut i.pending, true);
             drop(i);
@@ -752,14 +760,47 @@ impl Engine {
         c.apps.into_iter().filter(|a| a.enabled && ids.contains(&a.id)).collect()
     }
 
+    /// The active profile's web pages.
+    pub fn profile_pages(&self) -> Vec<String> {
+        let c = self.config.get();
+        c.profiles.iter().find(|p| p.id == c.active_profile).map(|p| p.pages.clone()).unwrap_or_default()
+    }
+
+    /// Whether the next OBS opening skips the programs.
+    pub fn skip_next(&self) -> bool {
+        self.lock().skip_next
+    }
+
+    /// Skip the programs (once) the next time OBS opens, or don't after all.
+    pub fn set_skip_next(&self, on: bool) {
+        let was = std::mem::replace(&mut self.lock().skip_next, on);
+        if was != on {
+            log(if on { "The programs won't start the next time OBS opens (once)" } else { "The programs start again when OBS opens" });
+        }
+    }
+
     /// Runs the start in the background: `one` program, or the active profile's.
     fn chain(self: &Arc<Self>, one: Option<App>) {
         let e = self.clone();
         self.rt.spawn(async move {
-            let apps = one.map_or_else(|| e.profile_apps(), |a| vec![a]);
-            e.run(apps).await;
+            match one {
+                Some(a) => e.run(vec![a]).await,
+                None => e.run_profile().await,
+            }
             e.end();
         });
+    }
+
+    /// The active profile's programs, then its web pages.
+    async fn run_profile(&self) {
+        self.run(self.profile_apps()).await;
+        for url in self.profile_pages() {
+            let os = self.os.clone();
+            let page = url.clone();
+            // The browser may take a moment to answer: not on the async threads.
+            let opened = tokio::task::spawn_blocking(move || os.open_page(&page)).await.unwrap_or(false);
+            log(if opened { format!("Opened {url}") } else { format!("Couldn't open {url}") });
+        }
     }
 
     /// The active profile's programs, without touching OBS.
@@ -845,7 +886,7 @@ impl Engine {
                 return e.end();
             }
             e.lock().obs_wait = false;
-            e.run(e.profile_apps()).await;
+            e.run_profile().await;
             e.end();
         });
         Ok(())
@@ -1638,6 +1679,40 @@ mod tests {
         assert_eq!(t.state("no"), ("running".into(), json!("still_open")));
         assert!(t.alive(ask) && t.alive(no));
         assert!(t.os.kills().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_profile_run_opens_its_pages_after_the_programs_and_a_single_start_does_not() {
+        let t = setup(vec![app("a", "process", "", 5)]);
+        t.cfg.update(|c| Ok(c.profiles[0].pages = vec!["https://dashboard.twitch.tv/".into(), "https://www.twitch.tv/popout/me/chat".into()])).unwrap();
+        t.e.tick().await;
+        t.e.start_app("a").unwrap();
+        t.e.idle().await;
+        assert!(t.os.pages().is_empty(), "one program alone opens no pages");
+        let obs = t.open_obs().await;
+        assert_eq!(t.os.pages(), ["https://dashboard.twitch.tv/", "https://www.twitch.tv/popout/me/chat"]);
+        t.os.exit(obs);
+        t.e.tick().await;
+        t.e.start_programs().unwrap();
+        t.e.idle().await;
+        assert_eq!(t.os.pages().len(), 4, "Start the programs opens them too");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skip_once_leaves_the_programs_alone_for_one_obs_opening() {
+        let t = setup(vec![app("a", "process", "", 5)]);
+        t.e.tick().await;
+        t.e.set_skip_next(true);
+        assert!(t.e.skip_next());
+        let obs = t.open_obs().await;
+        assert_eq!(t.os.count(&path("a")), 0, "skipped this time");
+        assert!(!t.e.skip_next(), "only once");
+        t.close_obs(obs).await;
+        t.open_obs().await;
+        assert_eq!(t.os.count(&path("a")), 1, "the next OBS opening starts them again");
+        t.e.set_skip_next(true);
+        t.e.set_skip_next(false);
+        assert!(!t.e.skip_next());
     }
 
     #[tokio::test(start_paused = true)]

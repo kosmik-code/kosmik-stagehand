@@ -82,7 +82,13 @@ pub struct Profile {
     pub id: String,
     pub name: String,
     pub apps: Vec<String>,
+    /// Web pages opened in the default browser once its programs have started (a stream dashboard,
+    /// the chat pop-out). http(s) only.
+    pub pages: Vec<String>,
 }
+
+pub const MAX_PAGES: usize = 10;
+const MAX_URL: usize = 2000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -131,7 +137,7 @@ impl Default for ConfigData {
     fn default() -> Self {
         ConfigData {
             apps: Vec::new(),
-            profiles: vec![Profile { id: "stream".into(), name: "Stream".into(), apps: Vec::new() }],
+            profiles: vec![Profile { id: "stream".into(), name: "Stream".into(), ..Profile::default() }],
             active_profile: "stream".into(),
             obs: Obs::default(),
             preflight: Preflight::default(),
@@ -283,6 +289,12 @@ impl ConfigData {
             if p.apps.iter().any(|id| !self.apps.iter().any(|a| a.id == *id)) {
                 errs.push(format!("{at}.apps: unknown_app"));
             }
+            if p.pages.len() > MAX_PAGES {
+                errs.push(format!("{at}.pages: too_many"));
+            }
+            if p.pages.iter().any(|u| !is_http_url(u) || u.len() > MAX_URL || u.chars().any(|c| c.is_whitespace() || c.is_control())) {
+                errs.push(format!("{at}.pages: invalid_url"));
+            }
         }
         if !self.profiles.iter().any(|p| p.id == self.active_profile) {
             errs.push("active_profile: unknown_profile".into());
@@ -337,7 +349,7 @@ impl ConfigData {
     /// A new, empty profile; returns its id.
     pub fn add_profile(&mut self, name: &str) -> String {
         let id = unique_id(slugify(name, "profile"), self.profiles.iter().map(|p| p.id.as_str()));
-        self.profiles.push(Profile { id: id.clone(), name: name.to_string(), apps: Vec::new() });
+        self.profiles.push(Profile { id: id.clone(), name: name.to_string(), ..Profile::default() });
         id
     }
 
@@ -493,7 +505,7 @@ mod tests {
         let c = Config::load(dir.path());
         let d = c.get();
         assert!(d.apps.is_empty());
-        assert_eq!(d.profiles, vec![Profile { id: "stream".into(), name: "Stream".into(), apps: vec![] }]);
+        assert_eq!(d.profiles, vec![Profile { id: "stream".into(), name: "Stream".into(), ..Profile::default() }]);
         assert_eq!(d.active_profile, "stream");
         assert_eq!(d.obs.on_close, "leave");
         let obs = if Path::new(DEFAULT_OBS_PATH).is_file() { DEFAULT_OBS_PATH } else { "" };
@@ -531,8 +543,11 @@ mod tests {
         let cases: Vec<(Box<dyn Fn(&mut ConfigData)>, &str)> = vec![
             (Box::new(|d| d.apps.push(app("streamer-bot", "Again"))), "app:streamer-bot.id: duplicate"),
             (Box::new(|d| d.apps.push(app("Bad Id", "X"))), "app:Bad Id.id: invalid_slug"),
-            (Box::new(|d| d.profiles.push(Profile { id: "stream".into(), name: "Dup".into(), apps: vec![] })), "profile:stream.id: duplicate"),
-            (Box::new(|d| d.profiles.push(Profile { id: "-x".into(), name: "X".into(), apps: vec![] })), "profile:-x.id: invalid_slug"),
+            (Box::new(|d| d.profiles.push(Profile { id: "stream".into(), name: "Dup".into(), ..Profile::default() })), "profile:stream.id: duplicate"),
+            (Box::new(|d| d.profiles.push(Profile { id: "-x".into(), name: "X".into(), ..Profile::default() })), "profile:-x.id: invalid_slug"),
+            (Box::new(|d| d.profiles[0].pages = vec!["file:///C:/x.html".into()]), "profile:stream.pages: invalid_url"),
+            (Box::new(|d| d.profiles[0].pages = vec!["https://a b".into()]), "profile:stream.pages: invalid_url"),
+            (Box::new(|d| d.profiles[0].pages = vec!["https://x.tv/".into(); 11]), "profile:stream.pages: too_many"),
             (Box::new(|d| d.active_profile = "nope".into()), "active_profile: unknown_profile"),
             (Box::new(|d| d.profiles.clear()), "profiles: required"),
         ];
