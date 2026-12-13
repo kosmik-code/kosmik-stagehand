@@ -3,7 +3,8 @@
 //!
 //! When OBS closes, the programs Stagehand itself started in that OBS session are left, closed or asked
 //! about (per program, else the general setting), last started first. A close is always the polite
-//! one (WM_CLOSE, as the window's X); a force-kill happens only for a program with kill_if_stuck, only
+//! one: WM_CLOSE (the window's X), then the question Windows asks programs at sign-out, which tray
+//! programs answer by quitting. A force-kill happens only for a program with kill_if_stuck, only
 //! for its own tracked pid, after its close timeout. Quitting Stagehand closes nothing.
 
 use crate::config::{App, Config};
@@ -16,6 +17,9 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 pub const OBS_EXES: [&str; 3] = ["obs64.exe", "obs32.exe", "obs.exe"];
+/// How long a program gets to close from its X before it is asked the way Windows asks at sign-out
+/// (at most half its close timeout).
+const CLOSE_GRACE: Duration = Duration::from_secs(3);
 /// How long Start everything waits for OBS to show up.
 const OBS_WAIT: Duration = Duration::from_secs(60);
 /// Crash restarts per program per OBS session.
@@ -447,31 +451,53 @@ impl Engine {
         });
     }
 
-    /// The polite close of one program already marked closing: WM_CLOSE, then up to its close timeout
-    /// for `pid` to exit. Still open: killed only with kill_if_stuck, else left running ("still_open",
-    /// or "no_window" when it had no window to ask). Returns its new state.
+    /// The polite close of one program already marked closing, the best way Windows has without a kill:
+    /// WM_CLOSE to its own windows (the X), and when it is still running a moment later (a tray program
+    /// with no window, or one that hides to the tray on the X) the sign-out question Windows itself asks
+    /// (`Os::end_session`), all within its close timeout. Still open then: killed only with
+    /// kill_if_stuck, else left running ("still_open", or "no_window" when nothing of it could be
+    /// asked). Returns its new state.
     /// `session`: the OBS session the close began in; `obs_close`: it is closing because OBS closed.
     /// Right before a kill it looks again: no kill when OBS opened again (a new session, or for an
     /// OBS-close OBS running again), nor when `pid` no longer runs this program (a reused pid).
     async fn close_pid(&self, app: &App, pid: u32, session: u64, obs_close: bool) -> &'static str {
         let id = app.id.as_str();
         let alive = || self.os.processes().iter().any(|p| p.pid == pid && is_program(p, &app.path));
+        let timeout = Duration::from_secs(app.close_timeout_secs.into());
+        let deadline = Instant::now() + timeout;
         let close = if alive() { self.os.close_windows(pid) } else { Default::default() };
-        let windows = close.posted;
+        let mut windows = close.posted;
         log(format!("{id}: asked to close (WM_CLOSE to {windows} windows of pid {pid})"));
-        if windows == 0 && close.access_denied && alive() {
-            self.set(id, "running", Some(pid), Some("close_access_denied"));
-            return "running";
-        }
-        if windows == 0 && !app.kill_if_stuck && alive() {
-            self.set(id, "running", Some(pid), Some("no_window"));
-            return "running";
-        }
-        let deadline = Instant::now() + Duration::from_secs(app.close_timeout_secs.into());
+        // The X gets a moment first; with no window to get it, straight on to the sign-out question.
+        let ask_at = if windows == 0 { Instant::now() } else { Instant::now() + CLOSE_GRACE.min(timeout / 2) };
+        let mut access_denied = close.access_denied;
+        let mut asked = false;
         loop {
             if !alive() {
                 self.set(id, "stopped", None, None);
                 return "stopped";
+            }
+            if !asked && Instant::now() >= ask_at {
+                asked = true;
+                let q = self.os.end_session(pid).await;
+                windows += q.asked;
+                access_denied |= q.access_denied;
+                log(match q {
+                    _ if q.asking_user => format!("{id}: still open and showing a question after the close; left to the person, not asked again"),
+                    _ if q.refused => format!("{id}: asked to quit as Windows does at sign-out ({} windows); it said no or didn't answer", q.asked),
+                    _ => format!("{id}: asked to quit as Windows does at sign-out ({} windows)", q.asked),
+                });
+                if windows == 0 && !q.asking_user && alive() {
+                    if access_denied {
+                        self.set(id, "running", Some(pid), Some("close_access_denied"));
+                        return "running";
+                    }
+                    if !app.kill_if_stuck {
+                        self.set(id, "running", Some(pid), Some("no_window"));
+                        return "running";
+                    }
+                }
+                continue;
             }
             if Instant::now() >= deadline {
                 break;
@@ -1571,6 +1597,47 @@ mod tests {
         assert_eq!(t.state("nw"), ("running".into(), json!("no_window")));
         assert_eq!(t.run("nw")["pid"], nw);
         assert!(t.alive(nw));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_tray_programs_are_asked_to_quit_as_windows_does_at_sign_out() {
+        let t = setup(vec![app("tray", "process", "", 5), with("hides", |a| a.close_timeout_secs = 10), app("win", "process", "", 5)]);
+        t.on_obs_close("close");
+        t.os.on_close(&path("tray"), Close::Tray(Duration::from_secs(1)));
+        t.os.on_close(&path("hides"), Close::HidesOnClose(Duration::from_secs(1)));
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        let (tray, hides, win) = (pid_of(&t, "tray"), pid_of(&t, "hides"), pid_of(&t, "win"));
+        let t0 = Instant::now();
+        t.os.exit(obs);
+        t.e.tick().await;
+        t.e.idle().await;
+        let took = Instant::now() - t0;
+        assert_eq!(t.os.closes(), [win, hides, tray]);
+        // win closes from its X; hides gets the X 3 s first; tray has no window, so it is asked at once.
+        assert_eq!(t.os.end_sessions(), [hides, tray]);
+        assert!(took >= Duration::from_secs(6) && took < Duration::from_secs(8), "{took:?}");
+        assert_eq!(t.os.kills(), Vec::<u32>::new());
+        for id in ["tray", "hides", "win"] {
+            assert_eq!(t.state(id), ("stopped".into(), Value::Null), "{id}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t4_a_program_asking_the_user_or_refusing_is_left_open() {
+        let t = setup(vec![with("ask", |a| a.close_timeout_secs = 4), with("no", |a| a.close_timeout_secs = 4)]);
+        t.on_obs_close("close");
+        t.os.on_close(&path("ask"), Close::AsksUser);
+        t.os.on_close(&path("no"), Close::Refuses);
+        t.e.tick().await;
+        let obs = t.open_obs().await;
+        let (ask, no) = (pid_of(&t, "ask"), pid_of(&t, "no"));
+        t.close_obs(obs).await;
+        assert_eq!(t.os.end_sessions(), [no, ask], "both get the question; ask's fake shows a dialog, so it isn't asked");
+        assert_eq!(t.state("ask"), ("running".into(), json!("still_open")));
+        assert_eq!(t.state("no"), ("running".into(), json!("still_open")));
+        assert!(t.alive(ask) && t.alive(no));
+        assert!(t.os.kills().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

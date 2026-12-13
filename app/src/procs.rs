@@ -7,10 +7,12 @@ use std::net::SocketAddr;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub type Fut<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 pub type Addrs<'a> = Pin<Box<dyn Future<Output = Vec<SocketAddr>> + Send + 'a>>;
+pub type Quit<'a> = Pin<Box<dyn Future<Output = EndSession> + Send + 'a>>;
 
 /// A running process: lower-case exe name, and its full path when Windows lets us read it.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,8 +48,10 @@ pub trait Os: Send + Sync {
     /// Starts `path` directly, or through the Windows elevation prompt when requested.
     /// An empty working directory uses the executable's folder.
     fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool, run_as_admin: bool) -> Result<u32, SpawnError>;
-    /// Sends WM_CLOSE to the process's top-level windows and reports Windows access denials.
+    /// Sends WM_CLOSE (the window's X) to the process's real windows and reports access denials.
     fn close_windows(&self, pid: u32) -> CloseWindows;
+    /// Asks the process to quit the way Windows does when signing out (see `end_session`).
+    fn end_session(&self, pid: u32) -> Quit<'_>;
     fn kill(&self, pid: u32, path: &str) -> bool;
     fn port_open(&self, port: u16) -> Fut<'_>;
     fn url_ok<'a>(&'a self, url: &'a str) -> Fut<'a>;
@@ -64,6 +68,18 @@ pub trait Os: Send + Sync {
 #[derive(Default)]
 pub struct CloseWindows {
     pub posted: u32,
+    pub access_denied: bool,
+}
+
+/// How a process answered "Windows is closing you" (see `end_session`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EndSession {
+    /// Windows that got the question.
+    pub asked: u32,
+    /// It said no (unsaved work, usually), or didn't answer in time: it was told it may stay.
+    pub refused: bool,
+    /// One of its windows is asking the user something (a "save changes?" after the X): not asked.
+    pub asking_user: bool,
     pub access_denied: bool,
 }
 
@@ -205,20 +221,41 @@ pub(crate) fn spawn_error(code: u32, path: &str) -> SpawnError {
     }
 }
 
-/// The top-level windows of process `pid`, visible or not, with whether each is visible.
-fn top_windows(pid: u32) -> Vec<(windows_sys::Win32::Foundation::HWND, bool)> {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+/// One top-level window of a process.
+struct TopWindow {
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    #[cfg_attr(not(test), allow(dead_code))]
+    visible: bool,
+    /// Shown, not a tool window, has a size, and not owned by a shown window: what the person sees
+    /// as the program's window (in the taskbar or Alt+Tab, minimized or not).
+    main: bool,
+    /// Shown and owned by a shown window: a dialog, such as "save changes?".
+    dialog: bool,
+}
+
+/// The top-level windows of process `pid`, shown or hidden. Tray programs keep only hidden or tool
+/// windows (the tray icon's, hotkeys', a single-instance window): closing those breaks the program
+/// without ending it, so the close never goes to them.
+fn top_windows(pid: u32) -> Vec<TopWindow> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW};
     struct Found {
         pid: u32,
-        list: Vec<(HWND, bool)>,
+        list: Vec<TopWindow>,
     }
     unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let found = unsafe { &mut *(lparam as *mut Found) };
-        let mut owner = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
-        if owner == found.pid {
-            found.list.push((hwnd, unsafe { IsWindowVisible(hwnd) } != 0));
+        let mut owner_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut owner_pid) };
+        if owner_pid == found.pid {
+            let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+            let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+            let owned = !owner.is_null() && unsafe { IsWindowVisible(owner) } != 0;
+            let tool = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW != 0;
+            let mut r: RECT = unsafe { std::mem::zeroed() };
+            let sized = unsafe { GetWindowRect(hwnd, &mut r) } != 0 && r.right > r.left && r.bottom > r.top;
+            let main = visible && !owned && !tool && sized;
+            found.list.push(TopWindow { hwnd, visible, main, dialog: visible && owned && sized });
         }
         1
     }
@@ -229,7 +266,7 @@ fn top_windows(pid: u32) -> Vec<(windows_sys::Win32::Foundation::HWND, bool)> {
 
 #[cfg(test)]
 pub(crate) fn has_visible_window(pid: u32) -> bool {
-    top_windows(pid).iter().any(|(_, visible)| *visible)
+    top_windows(pid).iter().any(|w| w.visible)
 }
 
 /// "http://host:port/path": a GET, and any answer below 500 counts. "https://": only whether host:port
@@ -306,13 +343,14 @@ pub(crate) fn spawn_direct(path: &str, cwd: &str, args: &[String], minimized: bo
     }
 }
 
-/// Post the same close message as the window's X, including to hidden tray windows.
+/// Posts the same close message as the window's X to the program's own windows (`TopWindow::main`),
+/// never to hidden helper windows.
 pub(crate) fn post_close(pid: u32) -> CloseWindows {
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
     let mut result = CloseWindows::default();
-    for (hwnd, _) in top_windows(pid) {
-        if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+    for w in top_windows(pid).into_iter().filter(|w| w.main) {
+        if unsafe { PostMessageW(w.hwnd, WM_CLOSE, 0, 0) } != 0 {
             result.posted += 1;
         } else if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
             result.access_denied = true;
@@ -321,10 +359,59 @@ pub(crate) fn post_close(pid: u32) -> CloseWindows {
     result
 }
 
+/// How long one window gets to answer during `end_session`, and all of them together.
+const END_SESSION_ANSWER: u32 = 3000;
+pub(crate) const END_SESSION_BUDGET: Duration = Duration::from_secs(10);
+
+/// What Windows does to a program when signing out, and what installers do through the Restart
+/// Manager: WM_QUERYENDSESSION ("may I close you?") to every top-level window of the process, then
+/// WM_ENDSESSION: "yes, close" when all agreed, else "never mind". Both carry ENDSESSION_CLOSEAPP
+/// (only this program is closing, not Windows). Tray programs that ignore the X quit on this.
+/// Not sent while the program shows a dialog (its answer to the X is up to the person). Blocks for
+/// up to `END_SESSION_BUDGET` (a window gets `END_SESSION_ANSWER`, a hung one none).
+pub(crate) fn end_session(pid: u32) -> EndSession {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ENDSESSION_CLOSEAPP, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_ENDSESSION, WM_QUERYENDSESSION};
+    let mut out = EndSession::default();
+    let windows = top_windows(pid);
+    if windows.iter().any(|w| w.dialog) {
+        out.asking_user = true;
+        return out;
+    }
+    let deadline = std::time::Instant::now() + END_SESSION_BUDGET;
+    let send = |hwnd, msg, wparam: usize| -> Result<isize, u32> {
+        let mut answer = 0usize;
+        let ok = unsafe { SendMessageTimeoutW(hwnd, msg, wparam, ENDSESSION_CLOSEAPP as isize, SMTO_ABORTIFHUNG, END_SESSION_ANSWER, &mut answer) };
+        if ok == 0 { Err(unsafe { GetLastError() }) } else { Ok(answer as isize) }
+    };
+    let mut asked = Vec::new();
+    for w in &windows {
+        if std::time::Instant::now() >= deadline {
+            out.refused = true;
+            break;
+        }
+        match send(w.hwnd, WM_QUERYENDSESSION, 0) {
+            Ok(yes) => {
+                asked.push(w.hwnd);
+                out.refused |= yes == 0;
+            }
+            Err(ERROR_ACCESS_DENIED) => out.access_denied = true,
+            // Gone meanwhile, hung or busy: no answer is no.
+            Err(_) => out.refused |= unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(w.hwnd) } != 0,
+        }
+    }
+    out.asked = asked.len() as u32;
+    for hwnd in asked {
+        // A program that agreed may exit inside this call: no answer is expected.
+        let _ = send(hwnd, WM_ENDSESSION, usize::from(!out.refused));
+    }
+    out
+}
+
 /// The real Windows calls.
 #[derive(Default)]
 pub struct WinOs {
-    elevated: crate::elevated::Children,
+    elevated: Arc<crate::elevated::Children>,
 }
 
 impl Os for WinOs {
@@ -368,11 +455,16 @@ impl Os for WinOs {
         spawn_direct(path, dir, args, minimized).map(|(pid, _)| pid).map_err(|code| spawn_error(code, path))
     }
 
-    /// The polite close: WM_CLOSE (what the window's X does) to every top-level window of that process,
-    /// hidden ones too (tray programs keep only hidden windows). Posted, so a program asking "save
-    /// changes?" never blocks Stagehand.
+    /// The polite close: WM_CLOSE (what the window's X does) to the program's own windows. Posted, so a
+    /// program asking "save changes?" never blocks Stagehand.
     fn close_windows(&self, pid: u32) -> CloseWindows {
         self.elevated.close(pid).unwrap_or_else(|| post_close(pid))
+    }
+
+    /// Blocks for a while (windows get time to answer), so it runs off the async threads.
+    fn end_session(&self, pid: u32) -> Quit<'_> {
+        let elevated = self.elevated.clone();
+        Box::pin(async move { tokio::task::spawn_blocking(move || elevated.end_session(pid).unwrap_or_else(|| end_session(pid))).await.unwrap_or_default() })
     }
 
     /// Verify the image on the handle used to terminate the tracked process.
@@ -453,15 +545,24 @@ pub mod fake {
         Fail(SpawnError),
     }
 
-    /// What a program does when it is asked to close (WM_CLOSE to its windows).
+    /// What a program does when it is asked to close (WM_CLOSE to its windows, then the sign-out
+    /// question, `end_session`).
     #[derive(Clone)]
     pub enum Close {
         /// Has one window and exits this long after the close.
         ExitAfter(Duration),
-        /// Has one window and stays open (an unsaved-changes question, a hung program).
+        /// Has one window and stays open whatever it is asked (a hung program).
         Ignore,
-        /// Has no top-level window, so nothing gets the close.
+        /// Has no top-level window at all, so nothing gets either.
         NoWindow,
+        /// A tray program: no window of its own, so no WM_CLOSE; exits this long after the sign-out question.
+        Tray(Duration),
+        /// Hides to the tray on the X, exits this long after the sign-out question.
+        HidesOnClose(Duration),
+        /// Has one window, ignores the X and says no to the sign-out question (unsaved work).
+        Refuses,
+        /// Shows "save changes?" on the X and waits for the person.
+        AsksUser,
     }
 
     /// Runs once, right after the next process list is taken and before it is returned.
@@ -492,9 +593,12 @@ pub mod fake {
         on_close: HashMap<String, Close>,
         /// Pids that exit at that time (they were asked to close).
         exits: HashMap<u32, Instant>,
-        /// Every close_windows and kill call, in order.
+        /// Every close_windows, end_session and kill call, in order.
         closes: Vec<u32>,
+        end_sessions: Vec<u32>,
         kills: Vec<u32>,
+        /// Pids showing "save changes?" after their close.
+        asking: HashSet<u32>,
         /// The pre-flight probes: none of them reach the real machine.
         obs_dir: Option<std::path::PathBuf>,
         disks: HashMap<String, u64>,
@@ -505,6 +609,15 @@ pub mod fake {
     pub struct FakeOs {
         st: Mutex<St>,
         t0: Instant,
+    }
+
+    impl St {
+        /// How the running process `pid` answers a close; unscripted ones exit 1 s after it.
+        fn how(&self, pid: u32) -> Option<Close> {
+            let p = self.procs.iter().find(|(_, p)| p.pid == pid).map(|(_, p)| p)?;
+            let how = self.on_close.iter().find(|(path, _)| p.path.as_deref() == Some(path.as_str()) || exe_of(path) == p.exe).map(|(_, c)| c.clone());
+            Some(how.unwrap_or(Close::ExitAfter(Duration::from_secs(1))))
+        }
     }
 
     fn exe_of(path: &str) -> String {
@@ -566,6 +679,10 @@ pub mod fake {
         /// Pids close_windows was called for.
         pub fn closes(&self) -> Vec<u32> {
             self.st().closes.clone()
+        }
+        /// Pids end_session was called for.
+        pub fn end_sessions(&self) -> Vec<u32> {
+            self.st().end_sessions.clone()
         }
         /// Pids kill was called for.
         pub fn kills(&self) -> Vec<u32> {
@@ -629,17 +746,36 @@ pub mod fake {
         fn close_windows(&self, pid: u32) -> CloseWindows {
             let mut st = self.st();
             st.closes.push(pid);
-            let Some(p) = st.procs.iter().find(|(_, p)| p.pid == pid).map(|(_, p)| p.clone()) else { return CloseWindows::default() };
-            let how = st.on_close.iter().find(|(path, _)| p.path.as_deref() == Some(path.as_str()) || exe_of(path) == p.exe).map(|(_, c)| c.clone());
-            let posted = match how.unwrap_or(Close::ExitAfter(Duration::from_secs(1))) {
+            let Some(how) = st.how(pid) else { return CloseWindows::default() };
+            let posted = match how {
                 Close::ExitAfter(d) => {
                     st.exits.entry(pid).or_insert(Instant::now() + d);
                     1
                 }
-                Close::Ignore => 1,
-                Close::NoWindow => 0,
+                Close::Ignore | Close::HidesOnClose(_) | Close::Refuses => 1,
+                Close::AsksUser => {
+                    st.asking.insert(pid);
+                    1
+                }
+                Close::NoWindow | Close::Tray(_) => 0,
             };
             CloseWindows { posted, access_denied: false }
+        }
+
+        fn end_session(&self, pid: u32) -> Quit<'_> {
+            let mut st = self.st();
+            st.end_sessions.push(pid);
+            let r = match st.how(pid) {
+                None | Some(Close::NoWindow) => EndSession::default(),
+                Some(_) if st.asking.contains(&pid) => EndSession { asking_user: true, ..Default::default() },
+                Some(Close::Tray(d) | Close::HidesOnClose(d)) => {
+                    st.exits.entry(pid).or_insert(Instant::now() + d);
+                    EndSession { asked: 1, ..Default::default() }
+                }
+                Some(Close::ExitAfter(_) | Close::Ignore) => EndSession { asked: 1, ..Default::default() },
+                Some(Close::Refuses | Close::AsksUser) => EndSession { asked: 1, refused: true, ..Default::default() },
+            };
+            Box::pin(async move { r })
         }
 
         fn kill(&self, pid: u32, path: &str) -> bool {
@@ -718,6 +854,8 @@ mod tests {
         assert_eq!(WinOs::default().spawn(r"C:\No Such Folder SH\x.exe", "", &[], false, false), Err(SpawnError::NotFound));
     }
 
+    const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+
     /// A throwaway PowerShell window this test starts itself: the close must end it. Nothing else is
     /// closed, and if it is still open the test kills that one process only.
     #[test]
@@ -725,7 +863,7 @@ mod tests {
         use std::os::windows::process::CommandExt;
         use std::time::Instant;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut child = std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        let mut child = std::process::Command::new(POWERSHELL)
             .args(["-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.Form]::new().ShowDialog()"])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
@@ -752,6 +890,58 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(sent >= 1, "{sent}");
+    }
+
+    /// A throwaway PowerShell window that hides on any close but Windows ending, like a program going to
+    /// the tray: the X only hides it, and the sign-out question ends it. If it is still open the test
+    /// kills that one process.
+    #[test]
+    fn a_program_that_hides_on_its_x_quits_when_asked_as_at_sign_out() {
+        use std::os::windows::process::CommandExt;
+        use std::time::Instant;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $f = [System.Windows.Forms.Form]::new(); \
+            $f.add_FormClosing({ param($s, $e) if ($e.CloseReason -ne 'WindowsShutDown') { $e.Cancel = $true; $s.Hide() } }); \
+            [System.Windows.Forms.Application]::Run($f)";
+        let mut child = std::process::Command::new(POWERSHELL)
+            .args(["-NoProfile", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("powershell starts");
+        let pid = child.id();
+        let fail = |child: &mut std::process::Child, why: String| -> ! {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{why}");
+        };
+        let t0 = Instant::now();
+        while !has_visible_window(pid) {
+            if child.try_wait().ok().flatten().is_some() || t0.elapsed() > Duration::from_secs(30) {
+                fail(&mut child, format!("the test window never showed up ({:?})", t0.elapsed()));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let sent = WinOs::default().close_windows(pid).posted;
+        let t1 = Instant::now();
+        while has_visible_window(pid) {
+            if t1.elapsed() > Duration::from_secs(10) {
+                fail(&mut child, "the X did not hide it".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            panic!("it should only have hidden");
+        }
+        assert_eq!(WinOs::default().close_windows(pid).posted, 0, "a hidden program has no window for the X");
+        let asked = end_session(pid);
+        let t2 = Instant::now();
+        while child.try_wait().ok().flatten().is_none() {
+            if t2.elapsed() > Duration::from_secs(10) {
+                fail(&mut child, format!("still open 10 s after the sign-out question ({asked:?})"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(sent >= 1 && asked.asked >= 1 && !asked.refused, "{sent} {asked:?}");
     }
 
     #[tokio::test]

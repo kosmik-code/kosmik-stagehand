@@ -1,7 +1,7 @@
 //! A Windows-approved helper starts one elevated child and handles close requests for that child.
 //! The control page and OBS watcher run with the desktop user's permissions.
 
-use crate::procs::{CloseWindows, SpawnError, post_close, quote, same_path, spawn_direct, spawn_error, wide};
+use crate::procs::{CloseWindows, END_SESSION_BUDGET, EndSession, SpawnError, end_session, post_close, quote, same_path, spawn_direct, spawn_error, wide};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -22,6 +22,7 @@ pub const HELPER_ARG: &str = "--elevated-child";
 const START: u8 = 0;
 const CLOSE: u8 = 1;
 const KILL: u8 = 2;
+const END_SESSION: u8 = 3;
 const POLL: Duration = Duration::from_millis(20);
 const IDLE_POLL: Duration = Duration::from_millis(100);
 const STARTUP: Duration = Duration::from_secs(10);
@@ -104,14 +105,22 @@ impl Pipe {
     }
 
     fn reply(&mut self, flag: bool, value: u32) -> io::Result<()> {
-        let mut bytes = [u8::from(flag), 0, 0, 0, 0];
+        self.reply_flags(u8::from(flag), value)
+    }
+
+    fn reply_flags(&mut self, flags: u8, value: u32) -> io::Result<()> {
+        let mut bytes = [flags, 0, 0, 0, 0];
         bytes[1..].copy_from_slice(&value.to_le_bytes());
         self.0.write_all(&bytes)
     }
 
     fn receive(&mut self, timeout: Duration) -> io::Result<(bool, u32)> {
-        let [flag, a, b, c, d] = self.read(timeout)?;
-        Ok((flag != 0, u32::from_le_bytes([a, b, c, d])))
+        self.receive_flags(timeout).map(|(flags, value)| (flags != 0, value))
+    }
+
+    fn receive_flags(&mut self, timeout: Duration) -> io::Result<(u8, u32)> {
+        let [flags, a, b, c, d] = self.read(timeout)?;
+        Ok((flags, u32::from_le_bytes([a, b, c, d])))
     }
 }
 
@@ -171,6 +180,24 @@ impl Children {
     pub(crate) fn kill(&self, pid: u32, path: &str) -> Option<bool> {
         self.request(pid, KILL, Some(path)).map(|(killed, _)| killed)
     }
+
+    /// `procs::end_session` run by the helper, which may talk to the elevated child's windows. It takes
+    /// seconds, so the child is out of the list meanwhile (the list isn't locked that long).
+    pub(crate) fn end_session(&self, pid: u32) -> Option<EndSession> {
+        let (path, mut pipe) = self.managed.lock().unwrap().remove(&pid)?;
+        let result = pipe.0.write_all(&[END_SESSION]).and_then(|_| pipe.receive_flags(END_SESSION_BUDGET * 2));
+        let (flags, asked) = result.ok()?;
+        self.managed.lock().unwrap().insert(pid, (path, pipe));
+        Some(unpack(flags, asked))
+    }
+}
+
+fn pack(r: EndSession) -> u8 {
+    u8::from(r.refused) | u8::from(r.asking_user) << 1 | u8::from(r.access_denied) << 2
+}
+
+fn unpack(flags: u8, asked: u32) -> EndSession {
+    EndSession { asked, refused: flags & 1 != 0, asking_user: flags & 2 != 0, access_denied: flags & 4 != 0 }
 }
 
 fn approve_helper<'a>(args: impl Iterator<Item = &'a str>) -> Result<OwnedHandle, SpawnError> {
@@ -240,6 +267,10 @@ fn serve_child(mut pipe: Pipe, pid: u32, child: &OwnedHandle) -> io::Result<()> 
             [CLOSE] => {
                 let CloseWindows { posted, access_denied } = post_close(pid);
                 pipe.reply(access_denied, posted)?;
+            }
+            [END_SESSION] => {
+                let r = end_session(pid);
+                pipe.reply_flags(pack(r), r.asked)?;
             }
             [KILL] => {
                 let killed = unsafe { TerminateProcess(child.as_raw_handle(), 1) } != 0;
