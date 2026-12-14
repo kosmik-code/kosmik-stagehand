@@ -95,6 +95,7 @@ document.querySelectorAll("#lang-switch button").forEach((b) => b.addEventListen
 // ---------------------------------------------------------------- tabs
 
 function setTab(next) {
+  if (next !== tab) cancelCapture();
   tab = TABS.includes(next) ? next : "status";
   document.querySelectorAll("[data-panel]").forEach((p) => (p.hidden = p.dataset.panel !== tab));
   document.querySelectorAll("[data-tab]").forEach((a) => {
@@ -453,7 +454,7 @@ function renderRows(cfg, eng, force) {
   const busy = boardBusy(eng);
   const locked = busy || acting;
   const { active, main, others } = boardLists(cfg, eng);
-  const rowSig = (r) => [r.app.id, r.app.name, r.app.enabled, r.app.run_as_admin, r.app.open_url, r.inProfile, r.run.state, r.run.pid, r.run.since_ms, r.run.message];
+  const rowSig = (r) => [r.app.id, r.app.name, r.app.enabled, r.app.run_as_admin, r.app.open_url, r.app.window, r.inProfile, r.run];
   const sig = JSON.stringify([main.map(rowSig), others.map(rowSig), locked, active.name, cfg.apps.length, getLanguage()]);
   if (sig === boardSig && !force) return;
   boardSig = sig;
@@ -480,6 +481,8 @@ function renderRows(cfg, eng, force) {
 function boardRow({ app: a, run: r, inProfile }, locked, profile) {
   const id = a.id;
   const closable = r.pid != null && CLOSABLE.has(r.state);
+  const external = closable && !r.launched;
+  const status = r.state === "stopped" && r.since_ms == null ? "unchecked" : r.state;
   const launch = closable || r.state === "closing" ? "restart" : "start";
   const canForce = r.pid != null && r.state === "running" && FORCE_CLOSE_MESSAGES.has(r.message);
   // Programs set to start minimized or hidden: the way back to their window.
@@ -491,16 +494,20 @@ function boardRow({ app: a, run: r, inProfile }, locked, profile) {
   const button = (kind, key, enabled) => h("button", {
     type: "button", class: "small", "data-key": `${key}:${id}`, disabled: locked || !enabled,
     text: t(`board.${kind}`), "aria-label": t(`board.${kind}Aria`, { name: a.name }),
-    onclick: () => appAction(a, kind),
+    onclick: () => {
+      if (external && !confirm(t(`board.confirmExternal.${kind}`, { name: a.name }))) return;
+      appAction(a, kind);
+    },
   });
   const url = /^https?:\/\//i.test(a.open_url ?? "") ? a.open_url : "";
   return h("li", { class: `board-row is-${r.state}` },
     h("div", { class: "board-id" },
       h("strong", { class: "board-name", text: a.name }),
       a.run_as_admin ? adminMark() : null,
+      external ? h("span", { class: "badge board-tag", text: t("board.external") }) : null,
       tag ? h("span", { class: "badge board-tag", text: tag }) : null),
     h("div", { class: "board-state" },
-      h("span", { class: `badge${tone ? ` tone-${tone}` : ""}`, role: "status", text: t(`run.${r.state}`) }),
+      h("span", { class: `badge${tone ? ` tone-${tone}` : ""}`, role: "status", text: t(`run.${status}`) }),
       r.since_ms
         ? h("time", { class: "hint board-since", datetime: new Date(r.since_ms).toISOString(), "data-since": String(r.since_ms),
             title: t("board.sinceTitle", { time: new Date(r.since_ms).toLocaleTimeString(getLanguage()) }), text: sinceText(r.since_ms) })
@@ -509,7 +516,7 @@ function boardRow({ app: a, run: r, inProfile }, locked, profile) {
     h("div", { class: "actions board-actions" },
       button(launch, "launch", launch === "restart" ? closable : !NO_START.has(r.state)),
       closable || r.state === "closing" ? button("close", "close", closable) : null,
-      showable ? h("button", { type: "button", class: "small", "data-key": `show:${id}`, disabled: locked,
+      showable ? h("button", { type: "button", class: "small", "data-key": `show:${id}`, disabled: acting,
         text: t("board.show"), "aria-label": t("board.showAria", { name: a.name }), onclick: () => showApp(a) }) : null,
       canForce ? h("button", { type: "button", class: "small danger", "data-key": `force-close:${id}`, disabled: locked,
         text: t("board.forceClose"), "aria-label": t("board.forceCloseAria", { name: a.name }), onclick: () => forceClose(a, r) }) : null,
@@ -620,8 +627,8 @@ async function answerClose(close) {
 let presets = [];
 let programsSig = "";
 let profileMode = null; // null | "new" | "rename"
-let pagesDraft = null; // { id, text } while the pages box has unsaved typing
-let pagesErrors = [];
+const pageDrafts = new Map();
+const savingPages = new Set();
 let profileName = "";
 let profileErrors = [];
 /** { id (null = new), draft, errors } while a program is being edited. */
@@ -661,7 +668,8 @@ function renderPrograms(force = false) {
   const sig = JSON.stringify([cfg.apps, cfg.profiles, cfg.active_profile, profileMode, profileErrors, getLanguage()]);
   if (sig === programsSig && !force) return;
   // Nobody's typing is thrown away: the profile name box waits until it's closed.
-  if ((profileMode || document.activeElement?.id === "profile-pages") && !force && $("#profiles").contains(document.activeElement)) return;
+  const editingPages = document.activeElement?.id === "profile-pages" && document.activeElement.dataset.profile === cfg.active_profile;
+  if ((profileMode || editingPages) && !force && $("#profiles").contains(document.activeElement)) return;
   programsSig = sig;
   renderProfiles(cfg);
   renderAppList(cfg);
@@ -715,32 +723,60 @@ function renderProfiles(cfg) {
 /** Web pages the profile opens once its programs have started: one address per line. */
 function pagesField(active) {
   const saved = (active.pages ?? []).join("\n");
-  const text = pagesDraft?.id === active.id ? pagesDraft.text : saved;
-  const msgs = pagesErrors.map(errorMessage);
+  const draft = pageDrafts.get(active.id);
+  const text = draft?.text ?? saved;
+  const msgs = (draft?.errors ?? []).flatMap((error) => {
+    if (errorParts(error).code !== "invalid_url") return [errorMessage(error)];
+    const invalid = [];
+    text.split(/\r?\n/).forEach((line, index) => {
+      const address = line.trim();
+      if (!address) return;
+      const params = { line: index + 1 };
+      if (!/^https?:\/\/.+/i.test(address)) invalid.push(t("profiles.scheme", params));
+      else if (/[\s\x00-\x1f\x7f-\x9f]/.test(address)) invalid.push(t("profiles.spaces", params));
+      else if (new TextEncoder().encode(address).length > 2000) invalid.push(t("profiles.length", params));
+    });
+    return invalid.length ? invalid : [errorMessage(error)];
+  });
+  const unsaved = h("span", { class: "hint tone-warn", hidden: text === saved, text: t("profiles.unsaved") });
+  const save = h("button", { type: "button", class: "small", "data-key": "pages-save", disabled: !draft || savingPages.has(active.id), text: t("common.save"), onclick: () => savePages(active) });
   return h("div", { class: `field pages-field${msgs.length ? " has-error" : ""}` },
     h("label", { for: "profile-pages", text: t("profiles.pages", { name: active.name }) }),
     h("textarea", {
-      id: "profile-pages", "data-key": "profile-pages", rows: "3", spellcheck: "false", class: "mono-input", value: text,
+      id: "profile-pages", "data-key": "profile-pages", "data-profile": active.id, rows: "3", spellcheck: "false", class: "mono-input", value: text,
       placeholder: "https://dashboard.twitch.tv/\nhttps://www.twitch.tv/popout/…/chat",
-      oninput: (e) => (pagesDraft = { id: active.id, text: e.target.value }),
+      oninput: (event) => {
+        const value = event.target.value;
+        unsaved.hidden = value === saved;
+        save.disabled = unsaved.hidden || savingPages.has(active.id);
+        if (value === saved && !savingPages.has(active.id)) pageDrafts.delete(active.id);
+        else pageDrafts.set(active.id, { text: value });
+        const field = event.target.closest(".field");
+        field.classList.remove("has-error");
+        field.querySelectorAll(".tone-bad").forEach((message) => message.remove());
+      },
     }),
     ...msgs.map((m) => h("span", { class: "hint tone-bad", text: m })),
     h("small", { class: "hint", text: t("profiles.pagesHint") }),
-    h("div", { class: "actions" }, h("button", { type: "button", class: "small", "data-key": "pages-save", text: t("common.save"), onclick: () => savePages(active) })));
+    h("div", { class: "actions" }, save, unsaved));
 }
 
 async function savePages(active) {
-  const text = pagesDraft?.id === active.id ? pagesDraft.text : (active.pages ?? []).join("\n");
+  const draft = pageDrafts.get(active.id);
+  if (!draft || savingPages.has(active.id)) return;
+  savingPages.add(active.id);
+  renderPrograms(true);
   try {
-    await api(`/api/profiles/${enc(active.id)}`, "PUT", { pages: lines(text) });
-    pagesDraft = null;
-    pagesErrors = [];
+    await api(`/api/profiles/${enc(active.id)}`, "PUT", { pages: lines(draft.text) });
+    if (pageDrafts.get(active.id) === draft) pageDrafts.delete(active.id);
     toast(t("profiles.pagesSaved"));
   } catch (e) {
     if (!e.data?.errors) return fail(e);
-    pagesErrors = e.data.errors;
+    draft.errors = e.data.errors;
+  } finally {
+    savingPages.delete(active.id);
+    renderPrograms(true);
   }
-  renderPrograms(true);
 }
 
 function openProfileName(mode, name) {
@@ -782,6 +818,7 @@ async function deleteProfile(p) {
   if (!confirm(t("profiles.confirmDelete", { name: p.name }))) return;
   try {
     await api(`/api/profiles/${enc(p.id)}`, "DELETE");
+    pageDrafts.delete(p.id);
     toast(t("profiles.deleted", { name: activeProfile(S.config).name }));
   } catch (e) {
     fail(e);
@@ -1200,6 +1237,7 @@ async function saveSettings(d) {
     if (!e.data?.errors) return fail(e);
     settingsErrors = e.data.errors;
     renderSettings(true);
+    $("#settings .has-error :is(input, select, textarea), #settings .errors")?.focus();
   }
 }
 
@@ -1320,27 +1358,48 @@ async function setHotkey(id, key) {
   }
 }
 
+let captureTimer;
+let pauseRequest = Promise.resolve();
+
+function pauseHotkeys(paused) {
+  pauseRequest = pauseRequest.then(() => api("/api/hotkeys/pause", "POST", { paused })).catch(() => {});
+  return pauseRequest;
+}
+
 async function startCapture(id) {
   hkCapture = id;
   hkError = null;
   renderHotkeys(true);
   // Let go of the hotkeys meanwhile, so even the current combination reaches this page.
-  await api("/api/hotkeys/pause", "POST", { paused: true }).catch(() => {});
-  $("#hk-capture")?.focus();
+  captureTimer = setTimeout(cancelCapture, 30000);
+  await pauseHotkeys(true);
+  if (hkCapture === id) $("#hk-capture")?.focus();
 }
 
-async function endCapture() {
+async function endCapture(restoreFocus = true) {
+  clearTimeout(captureTimer);
   const was = hkCapture;
   hkCapture = null;
   renderHotkeys(true);
-  if (was) await api("/api/hotkeys/pause", "POST", { paused: false }).catch(() => {});
+  if (!was) return;
+  if (restoreFocus) $(`[data-change-key="${CSS.escape(was)}"]`)?.focus();
+  await pauseHotkeys(false);
 }
+
+function cancelCapture() {
+  if (hkCapture) endCapture(false);
+}
+
+window.addEventListener("blur", cancelCapture);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) cancelCapture();
+});
 
 window.addEventListener("keydown", (e) => {
   if (!hkCapture) return;
   e.preventDefault();
   e.stopPropagation();
-  if (e.key === "Escape") return endCapture();
+  if (e.key === "Escape" || e.key === "Tab") return endCapture();
   if (["Control", "Alt", "Shift", "Meta", "AltGraph", "OS"].includes(e.key)) return; // wait for the real key
   const combo = comboFromEvent(e);
   if (!combo) {
@@ -1371,7 +1430,7 @@ function renderHotkeys(force = false) {
       h("span", { class: "hk-actions" },
         capturing
           ? h("button", { type: "button", class: "small", text: t("hk.cancel"), onclick: () => endCapture() })
-          : h("button", { type: "button", class: "small", text: t("hk.change"), disabled: hkCapture != null, onclick: () => startCapture(k.id) }),
+          : h("button", { type: "button", class: "small", "data-change-key": k.id, text: t("hk.change"), disabled: hkCapture != null, onclick: () => startCapture(k.id) }),
         // An action that is off out of the box has no default to go back to: Off covers it.
         !capturing && k.default && k.key !== k.default ? h("button", { type: "button", class: "small", text: t("hk.default", { key: k.default }), onclick: () => setHotkey(k.id, k.default) }) : null,
         !capturing && k.key ? h("button", { type: "button", class: "small", text: t("hk.off"), onclick: () => setHotkey(k.id, "") }) : null,

@@ -733,7 +733,7 @@ impl Engine {
         i.take_slot(None, false);
         drop(i);
         log("OBS opened: starting");
-        self.chain(None);
+        self.chain_profile();
     }
 
     /// Takes the one start slot.
@@ -755,7 +755,7 @@ impl Engine {
             i.take_slot(None, false);
             drop(i);
             log("OBS opened during that start: starting the profile now");
-            return self.chain(None);
+            return self.chain_profile();
         }
         i.busy = false;
         i.closing = false;
@@ -788,15 +788,16 @@ impl Engine {
 
     /// The active profile's switched-on programs, in list order.
     pub fn profile_apps(&self) -> Vec<App> {
-        let c = self.config.get();
-        let ids = c.profiles.iter().find(|p| p.id == c.active_profile).map(|p| p.apps.clone()).unwrap_or_default();
-        c.apps.into_iter().filter(|a| a.enabled && ids.contains(&a.id)).collect()
+        self.profile_start().0
     }
 
-    /// The active profile's web pages.
-    pub fn profile_pages(&self) -> Vec<String> {
-        let c = self.config.get();
-        c.profiles.iter().find(|p| p.id == c.active_profile).map(|p| p.pages.clone()).unwrap_or_default()
+    fn profile_start(&self) -> (Vec<App>, Vec<String>) {
+        let config = self.config.get();
+        let Some(profile) = config.profiles.into_iter().find(|profile| profile.id == config.active_profile) else {
+            return Default::default();
+        };
+        let apps = config.apps.into_iter().filter(|app| app.enabled && profile.apps.contains(&app.id)).collect();
+        (apps, profile.pages)
     }
 
     /// Whether the next OBS opening skips the programs.
@@ -812,34 +813,23 @@ impl Engine {
         }
     }
 
-    /// Runs the start in the background: `one` program, or the active profile's.
-    fn chain(self: &Arc<Self>, one: Option<App>) {
-        let e = self.clone();
-        self.rt.spawn(async move {
-            match one {
-                Some(a) => e.run(vec![a]).await,
-                None => e.run_profile().await,
-            }
-            e.end();
-        });
+    fn chain_profile(self: &Arc<Self>) {
+        let (apps, pages) = self.profile_start();
+        self.chain(apps, pages);
     }
 
-    /// The active profile's programs, then its web pages.
-    async fn run_profile(&self) {
-        self.run(self.profile_apps()).await;
-        for url in self.profile_pages() {
-            let os = self.os.clone();
-            let page = url.clone();
-            // The browser may take a moment to answer: not on the async threads.
-            let opened = tokio::task::spawn_blocking(move || os.open_page(&page)).await.unwrap_or(false);
-            log(if opened { format!("Opened {url}") } else { format!("Couldn't open {url}") });
-        }
+    fn chain(self: &Arc<Self>, apps: Vec<App>, pages: Vec<String>) {
+        let e = self.clone();
+        self.rt.spawn(async move {
+            e.run(apps, pages).await;
+            e.end();
+        });
     }
 
     /// The active profile's programs, without touching OBS.
     pub fn start_programs(self: &Arc<Self>) -> Result<(), StartError> {
         self.begin("Start the programs", None, false)?;
-        self.chain(None);
+        self.chain_profile();
         Ok(())
     }
 
@@ -854,7 +844,7 @@ impl Engine {
             return Err(StartError::Invalid(format!("app:{id}.path: required")));
         }
         self.begin(&format!("Start {id}"), Some(id), false)?;
-        self.chain(Some(app));
+        self.chain(vec![app], Vec::new());
         Ok(())
     }
 
@@ -873,10 +863,11 @@ impl Engine {
     /// says why), and the watcher still starts them if OBS opens later.
     pub fn start_everything(self: &Arc<Self>) -> Result<(), StartError> {
         self.begin("Start everything", Some("obs"), true)?;
+        let (apps, pages) = self.profile_start();
         if self.obs_now() {
             log("OBS is open already");
             self.lock().obs_wait = false;
-            self.chain(None);
+            self.chain(apps, pages);
             return Ok(());
         }
         let obs = self.config.get().obs;
@@ -919,16 +910,22 @@ impl Engine {
                 return e.end();
             }
             e.lock().obs_wait = false;
-            e.run_profile().await;
+            e.run(apps, pages).await;
             e.end();
         });
         Ok(())
     }
 
-    async fn run(&self, apps: Vec<App>) {
+    async fn run(&self, apps: Vec<App>, pages: Vec<String>) {
         for app in apps {
             self.lock().step = Some(app.id.clone());
             self.launch(&app).await;
+        }
+        for url in pages {
+            let os = self.os.clone();
+            let page = url.clone();
+            let opened = tokio::task::spawn_blocking(move || os.open_page(&page)).await.unwrap_or(false);
+            log(if opened { format!("Opened {url}") } else { format!("Couldn't open {url}") });
         }
         log("start finished");
     }
@@ -1039,8 +1036,8 @@ impl Engine {
         let apps: Vec<Value> = apps
             .iter()
             .map(|a| match i.runs.get(&a.id) {
-                Some(r) => json!({ "id": a.id, "state": r.state, "pid": r.pid, "since_ms": r.since_ms, "message": r.message }),
-                None => json!({ "id": a.id, "state": "stopped", "pid": null, "since_ms": null, "message": null }),
+                Some(r) => json!({ "id": a.id, "state": r.state, "pid": r.pid, "since_ms": r.since_ms, "message": r.message, "launched": i.launched.contains(&a.id) }),
+                None => json!({ "id": a.id, "state": "stopped", "pid": null, "since_ms": null, "message": null, "launched": false }),
             })
             .collect();
         json!({ "apps": apps, "chain": { "running": i.busy && !i.closing, "step": i.step, "message": i.message } })
@@ -1177,6 +1174,8 @@ mod tests {
         t.e.idle().await;
         assert_eq!(t.state("run1"), ("skipped".into(), json!("already_running")));
         assert_eq!(t.run("run1")["pid"], run1);
+        assert_eq!(t.run("run1")["launched"], false);
+        assert_eq!(t.run("other")["launched"], true);
         assert_eq!(t.state("run2"), ("skipped".into(), json!("already_running")));
         assert_eq!(t.run("run2")["pid"], run2);
         assert_eq!(t.state("other").0, "running");
@@ -1729,6 +1728,25 @@ mod tests {
         t.e.start_programs().unwrap();
         t.e.idle().await;
         assert_eq!(t.os.pages().len(), 4, "Start the programs opens them too");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switching_profiles_after_start_keeps_the_original_programs_and_pages() {
+        let t = setup(vec![app("a", "process", "", 5)]);
+        t.cfg.update(|config| {
+            config.profiles[0].pages = vec!["https://stream.example/".into()];
+            let other = config.add_profile("Recording");
+            config.profile_mut(&other)?.pages = vec!["https://recording.example/".into()];
+            Ok(())
+        }).unwrap();
+        t.e.start_programs().unwrap();
+        t.cfg.update(|config| config.set_active("recording")).unwrap();
+        t.e.idle().await;
+        assert_eq!(t.spawned_paths(), [path("a")]);
+        assert_eq!(t.os.pages(), ["https://stream.example/"]);
+        t.e.start_programs().unwrap();
+        t.e.idle().await;
+        assert_eq!(t.os.pages(), ["https://stream.example/", "https://recording.example/"]);
     }
 
     #[tokio::test(start_paused = true)]
