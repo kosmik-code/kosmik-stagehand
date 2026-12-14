@@ -9,7 +9,7 @@
 
 use crate::config::{App, Config};
 use crate::log::line as log;
-use crate::procs::{Os, Proc, SpawnError, folder_of, same_path};
+use crate::procs::{Os, Proc, SpawnError, Window, folder_of, same_path};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -467,6 +467,10 @@ impl Engine {
         let alive = || self.os.processes().iter().any(|p| p.pid == pid && is_program(p, &app.path));
         let timeout = Duration::from_secs(app.close_timeout_secs.into());
         let deadline = Instant::now() + timeout;
+        // A hidden window can't be closed like one on screen: back first, minimized.
+        if app.window == "hidden" && alive() {
+            self.os.show(pid, false);
+        }
         let close = if alive() { self.os.close_windows(pid) } else { Default::default() };
         let mut windows = close.posted;
         log(format!("{id}: asked to close (WM_CLOSE to {windows} windows of pid {pid})"));
@@ -601,6 +605,35 @@ impl Engine {
             e.end();
         });
         Ok(())
+    }
+
+    /// Show on the status board: the program's windows back on screen and in front, hidden ones too.
+    /// Any program with a live tracked pid (adopted ones too), also while a start or close runs.
+    /// Unknown id 404, nothing running 409 "not_running"; else how many windows (0: it has none).
+    pub async fn show_app(&self, id: &str) -> Result<u32, StartError> {
+        self.app(id)?;
+        let pid = {
+            let i = self.lock();
+            i.runs.get(id).filter(|r| matches!(r.state, "running" | "skipped" | "failed" | "starting")).and_then(|r| r.pid)
+        };
+        let Some(pid) = pid else { return Err(StartError::NotRunning) };
+        let os = self.os.clone();
+        let shown = tokio::task::spawn_blocking(move || os.show(pid, true)).await.unwrap_or(0);
+        log(format!("Show {id}: {shown} windows of pid {pid}"));
+        Ok(shown)
+    }
+
+    /// Quitting Stagehand closes nothing, and leaves nothing hidden: the windows it hid come back,
+    /// minimized.
+    pub fn release_windows(&self) {
+        let apps = self.config.get().apps;
+        let pids: Vec<u32> = {
+            let i = self.lock();
+            apps.iter().filter(|a| a.window == "hidden").filter_map(|a| i.runs.get(&a.id).and_then(|r| r.pid)).collect()
+        };
+        for pid in pids {
+            self.os.show(pid, false);
+        }
     }
 
     /// Closes one program politely, then starts it again once it is gone (same rules as Close).
@@ -853,7 +886,7 @@ impl Engine {
             return Err(StartError::Invalid("obs.path: required".into()));
         }
         // OBS looks for its files next to obs64.exe, so it starts in its own folder.
-        let pid = match self.os.spawn(&obs.path, &folder_of(&obs.path), &obs.args, false, false) {
+        let pid = match self.os.spawn(&obs.path, &folder_of(&obs.path), &obs.args, Window::Normal, false) {
             Ok(pid) => pid,
             Err(err) => {
                 log(format!("OBS could not be started: {err:?}"));
@@ -956,13 +989,13 @@ impl Engine {
 
     async fn spawn_app(&self, app: &App) -> Result<u32, SpawnError> {
         if !app.run_as_admin {
-            return self.os.spawn(&app.path, &app.cwd, &app.args, app.window == "minimized", false);
+            return self.os.spawn(&app.path, &app.cwd, &app.args, Window::from_setting(&app.window), false);
         }
         self.set(&app.id, "starting", None, Some("awaiting_admin"));
         // UAC can wait for the user. Keep the HTTP server and watcher responsive.
         let os = self.os.clone();
         let app = app.clone();
-        tokio::task::spawn_blocking(move || os.spawn(&app.path, &app.cwd, &app.args, app.window == "minimized", true))
+        tokio::task::spawn_blocking(move || os.spawn(&app.path, &app.cwd, &app.args, Window::from_setting(&app.window), true))
             .await
             .map_err(|e| SpawnError::Other(e.to_string()))?
     }
@@ -1096,7 +1129,7 @@ mod tests {
         }
         assert_eq!(t.e.view()["chain"], json!({ "running": false, "step": null, "message": null }));
         let s = &t.os.spawned()[0];
-        assert_eq!((s.cwd.as_str(), s.minimized), ("", false));
+        assert_eq!((s.cwd.as_str(), s.window), ("", Window::Normal));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1211,7 +1244,7 @@ mod tests {
         sleep(Duration::from_secs(5)).await;
         let s = t.os.spawned();
         assert_eq!(t.spawned_paths(), [OBS.to_string(), path("a")]);
-        assert_eq!((s[0].cwd.as_str(), s[0].args.clone(), s[0].minimized), (r"C:\OBS\bin\64bit", vec!["--startreplaybuffer".to_string()], false));
+        assert_eq!((s[0].cwd.as_str(), s[0].args.clone(), s[0].window), (r"C:\OBS\bin\64bit", vec!["--startreplaybuffer".to_string()], Window::Normal));
         assert!(s[1].at >= s[0].at + Duration::from_secs(3), "{s:?}");
         assert_eq!(t.state("a").0, "running");
         assert_eq!(t.e.obs_view(), json!({ "running": true }));
@@ -1751,7 +1784,7 @@ mod tests {
         t.e.idle().await;
         let spawned = t.os.spawned();
         assert_eq!(t.spawned_paths(), [path("admin"), path("regular")]);
-        assert!(spawned[0].run_as_admin && spawned[0].minimized);
+        assert!(spawned[0].run_as_admin && spawned[0].window == Window::Minimized);
         assert_eq!(spawned[0].args, ["one argument"]);
         assert!(!spawned[1].run_as_admin);
         assert_eq!(t.state("admin"), ("failed".into(), json!("admin_cancelled")));
@@ -1897,6 +1930,41 @@ mod tests {
         assert_eq!(t.state("a"), ("stopped".into(), Value::Null));
         assert_eq!(t.os.kills(), Vec::<u32>::new());
         assert_eq!(t.os.count(&path("a")), 2, "no crash restart after a close by hand");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn programs_start_minimized_or_hidden_and_show_brings_them_to_the_front() {
+        let t = setup(vec![with("h", |a| a.window = "hidden".into()), with("m", |a| a.window = "minimized".into()), app("n", "process", "", 5), with("tray", |a| a.window = "hidden".into()), app("off", "process", "", 5)]);
+        t.cfg.update(|c| c.profile_mut("stream").map(|p| p.apps.retain(|x| x != "off"))).unwrap();
+        t.os.on_close(&path("tray"), Close::Tray(Duration::from_secs(1)));
+        t.e.start_programs().unwrap();
+        t.e.idle().await;
+        let windows: Vec<Window> = t.os.spawned().iter().map(|s| s.window).collect();
+        assert_eq!(windows, [Window::Hidden, Window::Minimized, Window::Normal, Window::Hidden]);
+        assert_eq!(t.e.show_app("h").await, Ok(1));
+        assert_eq!(t.e.show_app("n").await, Ok(1), "any running program can be brought to the front");
+        assert_eq!(t.e.show_app("tray").await, Ok(0), "a tray program has no window to show");
+        assert_eq!(t.e.show_app("off").await, Err(StartError::NotRunning));
+        assert_eq!(t.e.show_app("nope").await, Err(StartError::NotFound));
+        assert_eq!(t.os.shows(), [(pid_of(&t, "h"), true), (pid_of(&t, "n"), true), (pid_of(&t, "tray"), true)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hidden_windows_come_back_before_a_close_and_when_stagehand_quits() {
+        let t = setup(vec![with("h", |a| a.window = "hidden".into()), with("h2", |a| a.window = "hidden".into()), app("n", "process", "", 5)]);
+        t.e.start_programs().unwrap();
+        t.e.idle().await;
+        let (h, h2) = (pid_of(&t, "h"), pid_of(&t, "h2"));
+        t.e.close_app("n").unwrap();
+        t.e.idle().await;
+        assert_eq!(t.os.shows(), [], "a program on screen is closed as it is");
+        t.e.close_app("h").unwrap();
+        t.e.idle().await;
+        assert_eq!(t.os.shows(), [(h, false)]);
+        assert_eq!(t.os.closes().last(), Some(&h), "shown first, then closed");
+        assert_eq!(t.state("h").0, "stopped");
+        t.e.release_windows();
+        assert_eq!(t.os.shows(), [(h, false), (h2, false)], "only the hidden program still running");
     }
 
     #[tokio::test(start_paused = true)]

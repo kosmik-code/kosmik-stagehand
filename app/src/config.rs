@@ -40,7 +40,7 @@ pub struct App {
     /// "" = the program's folder.
     pub cwd: String,
     pub args: Vec<String>,
-    /// "normal" | "minimized"
+    /// "normal" | "minimized" | "hidden" (see `procs::Window`)
     pub window: String,
     pub run_as_admin: bool,
     pub enabled: bool,
@@ -212,7 +212,7 @@ fn check_app(errs: &mut Vec<String>, a: &App) {
             err("path", "admin_exe_required");
         }
     }
-    if !["normal", "minimized"].contains(&a.window.as_str()) {
+    if !["normal", "minimized", "hidden"].contains(&a.window.as_str()) {
         err("window", "invalid_choice");
     }
     let number = |min: u32, max: u32| match a.wait.value.trim().parse::<u32>() {

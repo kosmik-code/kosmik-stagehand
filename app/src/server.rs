@@ -300,6 +300,11 @@ impl AppState {
                 self.started(self.engine.force_close_app(id, pid, since_ms))
             }
             ("POST", ["apps", id, "restart"]) => self.started(self.engine.restart_app(id)),
+            // {shown: windows brought back}; 0 means it has none to show (a tray program).
+            ("POST", ["apps", id, "show"]) => {
+                let shown = self.engine.show_app(id).await.map_err(HttpError::from)?;
+                Ok(json_reply(200, &json!({ "shown": shown })))
+            }
             ("POST", ["close", "answer"]) => {
                 let body = read_json(req).await?;
                 self.started(self.engine.answer_close(body.get("close").and_then(Value::as_bool)))
@@ -517,6 +522,10 @@ impl ServerHandle {
     /// Update status for the page ({state, via, latest...}).
     pub fn set_update(&self, v: Value) {
         *self.state.update.lock().unwrap_or_else(|e| e.into_inner()) = v;
+    }
+    /// Before this copy ends (an update): the windows Stagehand hid come back (`Engine::release_windows`).
+    pub fn release_windows(&self) {
+        self.state.engine.release_windows();
     }
     /// What the page's "Install now" button runs.
     pub fn set_installer(&self, f: Installer) {
@@ -855,11 +864,11 @@ pub mod tests {
         assert!(s.as_object().unwrap().contains_key("close_prompt") && s["close_prompt"].is_null(), "{s}");
         let (status, body) = c.json(M::POST, "/api/close/answer", Some(json!({ "close": true }))).await;
         assert_eq!((status, body["error"].as_str()), (409, Some("no close question is open")));
-        for p in ["/api/apps/nope/close", "/api/apps/nope/restart"] {
+        for p in ["/api/apps/nope/close", "/api/apps/nope/restart", "/api/apps/nope/show"] {
             assert_eq!(c.json(M::POST, p, None).await.0, 404, "{p}");
         }
         c.ok(M::POST, "/api/apps", Some(json!({ "name": "Tool", "path": r"C:\T\tool.exe", "wait": { "kind": "process", "timeout_secs": 5 } }))).await;
-        for p in ["/api/apps/tool/close", "/api/apps/tool/restart"] {
+        for p in ["/api/apps/tool/close", "/api/apps/tool/restart", "/api/apps/tool/show"] {
             let (status, body) = c.json(M::POST, p, None).await;
             assert_eq!((status, body["error"].as_str()), (409, Some("not_running")), "{p}");
         }
@@ -898,6 +907,8 @@ pub mod tests {
         let s = c.json(M::GET, "/api/state", None).await.1;
         assert_eq!(s["engine"]["apps"][0]["state"], "running");
         assert_eq!(c.fake.count(r"C:\T\tool.exe"), 3);
+        // Show answers how many windows came back.
+        assert_eq!(c.json(M::POST, "/api/apps/tool/show", None).await, (200, json!({ "shown": 1 })));
     }
 
     #[tokio::test]

@@ -47,7 +47,13 @@ pub trait Os: Send + Sync {
     fn processes(&self) -> Vec<Proc>;
     /// Starts `path` directly, or through the Windows elevation prompt when requested.
     /// An empty working directory uses the executable's folder.
-    fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool, run_as_admin: bool) -> Result<u32, SpawnError>;
+    /// `window`: how its windows start; minimized or hidden ones are also watched for a while (`tuck`).
+    fn spawn(&self, path: &str, cwd: &str, args: &[String], window: Window, run_as_admin: bool) -> Result<u32, SpawnError>;
+    /// Brings back the windows Stagehand hid for the process started as `pid`. `front`: its windows,
+    /// hidden or not, are restored and brought to the front (the Show button); else only the hidden
+    /// ones come back, minimized and without taking the focus (before closing it, or quitting).
+    /// The number of windows, 0 when it has none (a tray program).
+    fn show(&self, pid: u32, front: bool) -> u32;
     /// Sends WM_CLOSE (the window's X) to the process's real windows and reports access denials.
     fn close_windows(&self, pid: u32) -> CloseWindows;
     /// Asks the process to quit the way Windows does when signing out (see `end_session`).
@@ -68,6 +74,35 @@ pub trait Os: Send + Sync {
     fn connect(&self, addr: SocketAddr, timeout: Duration) -> Fut<'_>;
     /// The addresses `host` resolves to (DNS) within `timeout`; empty when it doesn't.
     fn resolve<'a>(&'a self, host: &'a str, port: u16, timeout: Duration) -> Addrs<'a>;
+}
+
+/// How a started program's windows are shown (the program's `window` setting).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Window {
+    #[default]
+    Normal,
+    /// In the taskbar, not on screen.
+    Minimized,
+    /// Not even in the taskbar: back with Show on the status board, or the program's own tray icon.
+    Hidden,
+}
+
+impl Window {
+    pub fn from_setting(s: &str) -> Self {
+        match s {
+            "minimized" => Window::Minimized,
+            "hidden" => Window::Hidden,
+            _ => Window::Normal,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Window::Normal => "normal",
+            Window::Minimized => "minimized",
+            Window::Hidden => "hidden",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -348,6 +383,144 @@ pub(crate) fn spawn_direct(path: &str, cwd: &str, args: &[String], minimized: bo
     }
 }
 
+/// How long a started program's windows are watched: at most `TUCK_FOR`, and `TUCK_SETTLE` after its
+/// first window was dealt with (a splash screen comes before the real window). A window is put back at
+/// most `TUCK_TRIES` times: the program may show it again as it starts, but a person restoring it
+/// by hand soon wins.
+const TUCK_FOR: Duration = Duration::from_secs(60);
+const TUCK_SETTLE: Duration = Duration::from_secs(10);
+const TUCK_POLL: Duration = Duration::from_millis(50);
+const TUCK_TRIES: u8 = 3;
+
+/// Per started process: the windows Stagehand hid, and whether it still watches for new ones.
+#[derive(Default)]
+struct Tucked {
+    hidden: Vec<isize>,
+    watching: bool,
+}
+
+static TUCKED: std::sync::Mutex<Option<std::collections::HashMap<u32, Tucked>>> = std::sync::Mutex::new(None);
+
+fn tucked<R>(f: impl FnOnce(&mut std::collections::HashMap<u32, Tucked>) -> R) -> R {
+    let mut map = TUCKED.lock().unwrap_or_else(|e| e.into_inner());
+    f(map.get_or_insert_with(Default::default))
+}
+
+/// Many programs ignore "start minimized", so after starting one Stagehand watches its windows for a
+/// while (on its own thread) and minimizes or hides each one that shows up. `child` is the handle
+/// from the launch: when it has exited, there is nothing left to watch.
+pub(crate) fn tuck(pid: u32, child: OwnedHandle, window: Window) {
+    if window == Window::Normal {
+        return;
+    }
+    tucked(|m| m.insert(pid, Tucked { hidden: Vec::new(), watching: true }));
+    std::thread::spawn(move || {
+        tuck_windows(pid, &child, window == Window::Hidden);
+        tucked(|m| {
+            if let Some(t) = m.get_mut(&pid) {
+                t.watching = false;
+            }
+            if m.get(&pid).is_some_and(|t| t.hidden.is_empty()) {
+                m.remove(&pid);
+            }
+        });
+    });
+}
+
+fn tuck_windows(pid: u32, child: &OwnedHandle, hide: bool) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_HIDE, SW_MINIMIZE, ShowWindowAsync};
+    let start = std::time::Instant::now();
+    let mut first: Option<std::time::Instant> = None;
+    let mut tries: std::collections::HashMap<isize, u8> = Default::default();
+    loop {
+        let still = tucked(|m| m.get(&pid).is_some_and(|t| t.watching));
+        let alive = unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } == WAIT_TIMEOUT;
+        if !still || !alive || start.elapsed() > TUCK_FOR || first.is_some_and(|f| f.elapsed() > TUCK_SETTLE) {
+            return;
+        }
+        for w in top_windows(pid).into_iter().filter(|w| w.main) {
+            first.get_or_insert_with(std::time::Instant::now);
+            // A main window is a shown one: hidden windows need hiding, minimized ones are done.
+            if !hide && unsafe { IsIconic(w.hwnd) } != 0 {
+                continue;
+            }
+            let n = tries.entry(w.hwnd as isize).or_default();
+            if *n >= TUCK_TRIES {
+                continue;
+            }
+            *n += 1;
+            // Async: a program that hangs as it starts never holds Stagehand up. Minimizing hands the
+            // focus back to the window before it (OBS, or the game), hiding too.
+            unsafe { ShowWindowAsync(w.hwnd, if hide { SW_HIDE } else { SW_MINIMIZE }) };
+            if hide {
+                tucked(|m| {
+                    let t = m.entry(pid).or_default();
+                    if !t.hidden.contains(&(w.hwnd as isize)) {
+                        t.hidden.push(w.hwnd as isize);
+                    }
+                });
+            }
+        }
+        std::thread::sleep(TUCK_POLL);
+    }
+}
+
+/// `Os::show` on this machine: stops the watching, brings back the windows Stagehand hid (if they
+/// still belong to `pid`), and with `front` also restores the program's other windows and brings the
+/// first one to the front. Waits a moment so the windows are shown when it returns (a close may follow).
+pub(crate) fn show_windows(pid: u32, front: bool) -> u32 {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindow, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE, ShowWindowAsync};
+    let hidden = tucked(|m| m.remove(&pid)).map(|t| t.hidden).unwrap_or_default();
+    let ours = |h: HWND| {
+        let mut owner = 0u32;
+        unsafe { IsWindow(h) != 0 && GetWindowThreadProcessId(h, &mut owner) != 0 && owner == pid }
+    };
+    let mut list: Vec<HWND> = hidden.into_iter().map(|h| h as HWND).filter(|h| ours(*h)).collect();
+    if front {
+        for w in top_windows(pid).into_iter().filter(|w| w.main) {
+            if !list.contains(&w.hwnd) {
+                list.push(w.hwnd);
+            }
+        }
+    }
+    for &h in &list {
+        let how = match () {
+            _ if !front => SW_SHOWMINNOACTIVE,
+            _ if unsafe { IsIconic(h) } != 0 => SW_RESTORE,
+            _ => SW_SHOW,
+        };
+        unsafe { ShowWindowAsync(h, how) };
+    }
+    if !list.is_empty() {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if let (true, Some(&h)) = (front, list.first()) {
+        bring_to_front(h);
+    }
+    list.len() as u32
+}
+
+/// Windows lets only the program in front give the focus away, and that is the browser here. Sharing
+/// its input for a moment (the usual way round it) lets the window come to the front, not just flash.
+fn bring_to_front(h: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
+    unsafe {
+        let me = GetCurrentThreadId();
+        let front = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        let attached = front != 0 && front != me && AttachThreadInput(me, front, 1) != 0;
+        BringWindowToTop(h);
+        SetForegroundWindow(h);
+        if attached {
+            AttachThreadInput(me, front, 0);
+        }
+    }
+}
+
 /// Posts the same close message as the window's X to the program's own windows (`TopWindow::main`),
 /// never to hidden helper windows.
 pub(crate) fn post_close(pid: u32) -> CloseWindows {
@@ -504,7 +677,7 @@ impl Os for WinOs {
         out
     }
 
-    fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool, run_as_admin: bool) -> Result<u32, SpawnError> {
+    fn spawn(&self, path: &str, cwd: &str, args: &[String], window: Window, run_as_admin: bool) -> Result<u32, SpawnError> {
         let default_dir;
         let dir = if cwd.trim().is_empty() {
             default_dir = folder_of(path);
@@ -513,9 +686,16 @@ impl Os for WinOs {
             cwd
         };
         if run_as_admin {
-            return self.elevated.spawn(path, dir, args, minimized);
+            return self.elevated.spawn(path, dir, args, window);
         }
-        spawn_direct(path, dir, args, minimized).map(|(pid, _)| pid).map_err(|code| spawn_error(code, path))
+        // Hidden ones start minimized too, so they don't flash up before they are hidden.
+        let (pid, child) = spawn_direct(path, dir, args, window != Window::Normal).map_err(|code| spawn_error(code, path))?;
+        tuck(pid, child, window);
+        Ok(pid)
+    }
+
+    fn show(&self, pid: u32, front: bool) -> u32 {
+        self.elevated.show(pid, front).unwrap_or_else(|| show_windows(pid, front))
     }
 
     /// The polite close: WM_CLOSE (what the window's X does) to the program's own windows. Posted, so a
@@ -652,7 +832,7 @@ pub mod fake {
         pub path: String,
         pub cwd: String,
         pub args: Vec<String>,
-        pub minimized: bool,
+        pub window: Window,
         pub run_as_admin: bool,
         /// Since the fake was made.
         pub at: Duration,
@@ -675,6 +855,8 @@ pub mod fake {
         /// Every close_windows, end_session and kill call, in order.
         closes: Vec<u32>,
         end_sessions: Vec<u32>,
+        /// Every show call: (pid, front).
+        shows: Vec<(u32, bool)>,
         /// Pages opened, in order, and what starts with Windows.
         pages: Vec<String>,
         startup: Vec<String>,
@@ -771,6 +953,10 @@ pub mod fake {
             self.st().startup = paths.iter().map(|p| p.to_string()).collect();
         }
         /// Pids end_session was called for.
+        pub fn shows(&self) -> Vec<(u32, bool)> {
+            self.st().shows.clone()
+        }
+
         pub fn end_sessions(&self) -> Vec<u32> {
             self.st().end_sessions.clone()
         }
@@ -816,10 +1002,10 @@ pub mod fake {
             list
         }
 
-        fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool, run_as_admin: bool) -> Result<u32, SpawnError> {
+        fn spawn(&self, path: &str, cwd: &str, args: &[String], window: Window, run_as_admin: bool) -> Result<u32, SpawnError> {
             let mut st = self.st();
             let at = Instant::now() - self.t0;
-            st.spawned.push(Spawned { path: path.into(), cwd: cwd.into(), args: args.to_vec(), minimized, run_as_admin, at });
+            st.spawned.push(Spawned { path: path.into(), cwd: cwd.into(), args: args.to_vec(), window, run_as_admin, at });
             let outcome = st.script.get_mut(path).and_then(VecDeque::pop_front).unwrap_or(Outcome::Appear(Duration::ZERO));
             st.next_pid += 1;
             let pid = st.next_pid;
@@ -831,6 +1017,14 @@ pub mod fake {
                     Ok(pid)
                 }
             }
+        }
+
+        /// A running process has one window, unless it has none (`Close::Tray`, `Close::NoWindow`).
+        fn show(&self, pid: u32, front: bool) -> u32 {
+            let mut st = self.st();
+            st.shows.push((pid, front));
+            let tray = matches!(st.how(pid), Some(Close::Tray(_) | Close::NoWindow));
+            u32::from(st.procs.iter().any(|(_, p)| p.pid == pid) && !tray)
         }
 
         fn close_windows(&self, pid: u32) -> CloseWindows {
@@ -943,14 +1137,14 @@ mod tests {
     fn spawns_a_harmless_program_minimized_and_reports_missing_ones() {
         let ping = r"C:\Windows\System32\PING.EXE";
         let args = ["-n".to_string(), "3".into(), "127.0.0.1".into()];
-        let pid = WinOs::default().spawn(ping, r"C:\Windows\Temp", &args, true, false).expect("ping starts");
+        let pid = WinOs::default().spawn(ping, r"C:\Windows\Temp", &args, Window::Minimized, false).expect("ping starts");
         let listed = WinOs::default().processes().into_iter().find(|p| p.pid == pid);
         WinOs::default().kill(pid, ping);
         let p = listed.expect("ping is listed");
         assert_eq!(p.exe, "ping.exe");
         assert!(p.path.is_some_and(|path| path.eq_ignore_ascii_case(ping)));
-        assert_eq!(WinOs::default().spawn(r"C:\Windows\System32\no-such-program-sh.exe", "", &[], false, false), Err(SpawnError::NotFound));
-        assert_eq!(WinOs::default().spawn(r"C:\No Such Folder SH\x.exe", "", &[], false, false), Err(SpawnError::NotFound));
+        assert_eq!(WinOs::default().spawn(r"C:\Windows\System32\no-such-program-sh.exe", "", &[], Window::Normal, false), Err(SpawnError::NotFound));
+        assert_eq!(WinOs::default().spawn(r"C:\No Such Folder SH\x.exe", "", &[], Window::Normal, false), Err(SpawnError::NotFound));
     }
 
     const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
@@ -989,6 +1183,60 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(sent >= 1, "{sent}");
+    }
+
+    /// A throwaway PowerShell window started hidden: Stagehand hides it as it shows up, and brings it
+    /// back (minimized, so the test takes no focus). Then it is closed, or killed if it stays.
+    #[test]
+    fn a_program_started_hidden_is_hidden_and_comes_back() {
+        use std::time::Instant;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+        let os = WinOs::default();
+        // Application.Run, as a program's main window: a ShowDialog form ends when it is hidden.
+        let args = ["-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::Run([System.Windows.Forms.Form]::new())"].map(String::from);
+        let pid = os.spawn(POWERSHELL, "", &args, Window::Hidden, false).expect("powershell starts");
+        let hidden = || tucked(|m| m.get(&pid).map(|t| t.hidden.clone()).unwrap_or_default());
+        let t0 = Instant::now();
+        while hidden().is_empty() && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let was_hidden = !hidden().is_empty() && !has_visible_window(pid);
+        let shown = os.show(pid, false);
+        let back = top_windows(pid).iter().any(|w| w.main && unsafe { IsIconic(w.hwnd) } != 0);
+        os.close_windows(pid);
+        let t1 = Instant::now();
+        while os.processes().iter().any(|p| p.pid == pid) && t1.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        os.kill(pid, POWERSHELL);
+        assert!(was_hidden, "the window was not hidden ({:?})", t0.elapsed());
+        assert!(shown == 1 && back, "the window did not come back minimized ({shown})");
+        assert!(tucked(|m| !m.contains_key(&pid)), "nothing is kept once it is shown");
+    }
+
+    /// A throwaway PowerShell window started minimized ends up minimized, whether or not it listens to
+    /// the request. Then it is closed, or killed if it stays.
+    #[test]
+    fn a_program_started_minimized_is_minimized() {
+        use std::time::Instant;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+        let os = WinOs::default();
+        let args = ["-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; $f = [System.Windows.Forms.Form]::new(); $f.WindowState = 'Normal'; [System.Windows.Forms.Application]::Run($f)"].map(String::from);
+        let pid = os.spawn(POWERSHELL, "", &args, Window::Minimized, false).expect("powershell starts");
+        let t0 = Instant::now();
+        let minimized = || top_windows(pid).iter().any(|w| w.main && unsafe { IsIconic(w.hwnd) } != 0);
+        while !minimized() && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let ok = minimized() && !top_windows(pid).iter().any(|w| w.main && unsafe { IsIconic(w.hwnd) } == 0);
+        os.close_windows(pid);
+        let t1 = Instant::now();
+        while os.processes().iter().any(|p| p.pid == pid) && t1.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        os.kill(pid, POWERSHELL);
+        assert!(ok, "the window is not minimized ({:?})", t0.elapsed());
     }
 
     /// A throwaway PowerShell window that hides on any close but Windows ending, like a program going to

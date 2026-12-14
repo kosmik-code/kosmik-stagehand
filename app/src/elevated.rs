@@ -1,7 +1,7 @@
 //! A Windows-approved helper starts one elevated child and handles close requests for that child.
 //! The control page and OBS watcher run with the desktop user's permissions.
 
-use crate::procs::{CloseWindows, END_SESSION_BUDGET, EndSession, SpawnError, end_session, post_close, quote, same_path, spawn_direct, spawn_error, wide};
+use crate::procs::{CloseWindows, END_SESSION_BUDGET, EndSession, SpawnError, Window, end_session, post_close, quote, same_path, show_windows, spawn_direct, spawn_error, tuck, wide};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -23,6 +23,9 @@ const START: u8 = 0;
 const CLOSE: u8 = 1;
 const KILL: u8 = 2;
 const END_SESSION: u8 = 3;
+/// `procs::show_windows`, to the front or minimized.
+const SHOW_FRONT: u8 = 4;
+const SHOW_MINIMIZED: u8 = 5;
 const POLL: Duration = Duration::from_millis(20);
 const IDLE_POLL: Duration = Duration::from_millis(100);
 const STARTUP: Duration = Duration::from_secs(10);
@@ -130,7 +133,7 @@ pub(crate) struct Children {
 }
 
 impl Children {
-    pub(crate) fn spawn(&self, path: &str, cwd: &str, args: &[String], minimized: bool) -> Result<u32, SpawnError> {
+    pub(crate) fn spawn(&self, path: &str, cwd: &str, args: &[String], window: Window) -> Result<u32, SpawnError> {
         let os_error = |err: io::Error| SpawnError::Other(err.to_string());
         if !Path::new(path).is_file() {
             return Err(SpawnError::NotFound);
@@ -139,8 +142,7 @@ impl Children {
         let mut pipe = Pipe::listen(id).map_err(os_error)?;
         let id_arg = id.to_string();
         let controller = std::process::id().to_string();
-        let window = if minimized { "minimized" } else { "normal" };
-        let argv = [HELPER_ARG, &id_arg, &controller, window, path, cwd];
+        let argv = [HELPER_ARG, &id_arg, &controller, window.as_str(), path, cwd];
         let helper = approve_helper(argv.into_iter().chain(args.iter().map(String::as_str)))?;
         let helper_pid = unsafe { GetProcessId(helper.as_raw_handle()) };
         if helper_pid == 0 {
@@ -179,6 +181,12 @@ impl Children {
 
     pub(crate) fn kill(&self, pid: u32, path: &str) -> Option<bool> {
         self.request(pid, KILL, Some(path)).map(|(killed, _)| killed)
+    }
+
+    /// `procs::show_windows` run by the helper: Windows keeps Stagehand from moving an elevated
+    /// program's windows itself.
+    pub(crate) fn show(&self, pid: u32, front: bool) -> Option<u32> {
+        self.request(pid, if front { SHOW_FRONT } else { SHOW_MINIMIZED }, None).map(|(_, shown)| shown)
     }
 
     /// `procs::end_session` run by the helper, which may talk to the elevated child's windows. It takes
@@ -247,12 +255,24 @@ pub fn run_helper(argv: &[String]) -> io::Result<()> {
     if pipe.read(STARTUP)? != [START] {
         return Err(io::Error::other("invalid elevated launch command"));
     }
-    let (pid, child) = match spawn_direct(path, cwd, args, window == "minimized") {
+    let window = Window::from_setting(window);
+    let (pid, child) = match spawn_direct(path, cwd, args, window != Window::Normal) {
         Ok(child) => child,
         Err(code) => return pipe.reply(false, code),
     };
+    if window != Window::Normal {
+        // The watcher gets its own handle; this one tells the helper when its child is gone.
+        if let Ok(watch) = child.try_clone() {
+            tuck(pid, watch, window);
+        }
+    }
     pipe.reply(true, pid)?;
-    serve_child(pipe, pid, &child)
+    let served = serve_child(pipe, pid, &child);
+    // Stagehand quit (or the pipe broke) with the child still running: never leave it hidden.
+    if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } == WAIT_TIMEOUT {
+        show_windows(pid, false);
+    }
+    served
 }
 
 fn serve_child(mut pipe: Pipe, pid: u32, child: &OwnedHandle) -> io::Result<()> {
@@ -271,6 +291,10 @@ fn serve_child(mut pipe: Pipe, pid: u32, child: &OwnedHandle) -> io::Result<()> 
             [END_SESSION] => {
                 let r = end_session(pid);
                 pipe.reply_flags(pack(r), r.asked)?;
+            }
+            [command @ (SHOW_FRONT | SHOW_MINIMIZED)] => {
+                let shown = show_windows(pid, command == SHOW_FRONT);
+                pipe.reply(true, shown)?;
             }
             [KILL] => {
                 let killed = unsafe { TerminateProcess(child.as_raw_handle(), 1) } != 0;

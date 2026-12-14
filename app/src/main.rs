@@ -381,7 +381,10 @@ fn main() {
                         let _ = if on { l.disable() } else { l.enable() };
                         let _ = auto.set_checked(l.is_enabled().unwrap_or(!on));
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        engine.release_windows();
+                        app.exit(0)
+                    }
                     _ => {}
                 })
                 .build(app)?;

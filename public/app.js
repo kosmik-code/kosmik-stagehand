@@ -307,6 +307,7 @@ let boardSig = "";
 const RUN_TONE = { running: "ok", skipped: "ok", starting: "warn", closing: "warn", failed: "bad" };
 // A close that didn't end the program (or had to force it) is worth a look.
 const FORCE_CLOSE_MESSAGES = new Set(["still_open", "no_window", "force_failed"]);
+const SHOWABLE = new Set(["running", "skipped", "failed", "starting"]);
 const MSG_TONE = { still_open: "warn", no_window: "warn", force_failed: "warn", close_access_denied: "warn", killed: "warn" };
 const CLOSING_ERR = "programs are being closed";
 /** States with a pid Stagehand may close (the server's rule for Close and Restart). */
@@ -481,6 +482,8 @@ function boardRow({ app: a, run: r, inProfile }, locked, profile) {
   const closable = r.pid != null && CLOSABLE.has(r.state);
   const launch = closable || r.state === "closing" ? "restart" : "start";
   const canForce = r.pid != null && r.state === "running" && FORCE_CLOSE_MESSAGES.has(r.message);
+  // Programs set to start minimized or hidden: the way back to their window.
+  const showable = r.pid != null && (a.window === "minimized" || a.window === "hidden") && SHOWABLE.has(r.state);
   const tone = RUN_TONE[r.state];
   const msg = r.message ? (has(`run.msg.${r.message}`) ? t(`run.msg.${r.message}`) : r.message) : null;
   const msgTone = r.state === "failed" ? " tone-bad" : MSG_TONE[r.message] ? ` tone-${MSG_TONE[r.message]}` : "";
@@ -506,6 +509,8 @@ function boardRow({ app: a, run: r, inProfile }, locked, profile) {
     h("div", { class: "actions board-actions" },
       button(launch, "launch", launch === "restart" ? closable : !NO_START.has(r.state)),
       closable || r.state === "closing" ? button("close", "close", closable) : null,
+      showable ? h("button", { type: "button", class: "small", "data-key": `show:${id}`, disabled: locked,
+        text: t("board.show"), "aria-label": t("board.showAria", { name: a.name }), onclick: () => showApp(a) }) : null,
       canForce ? h("button", { type: "button", class: "small danger", "data-key": `force-close:${id}`, disabled: locked,
         text: t("board.forceClose"), "aria-label": t("board.forceCloseAria", { name: a.name }), onclick: () => forceClose(a, r) }) : null,
       r.message === "needs_admin" ? h("button", { type: "button", class: "small", "data-key": `configure:${id}`,
@@ -546,8 +551,9 @@ async function act(key, call, done, name) {
   acting = true;
   renderBoard(true);
   try {
-    await call();
-    toast(done);
+    const answer = await call();
+    if (typeof done === "function") toast(...done(answer));
+    else toast(done);
   } catch (e) {
     toast(actionError(e, name), "bad");
   } finally {
@@ -583,6 +589,12 @@ const DONE = { start: "status.starting", restart: "board.did.restart", close: "b
 function appAction(a, kind) {
   const key = kind === "close" ? "close" : "launch";
   return act(`${key}:${a.id}`, () => api(`/api/apps/${enc(a.id)}/${kind}`, "POST", {}), t(DONE[kind], { name: a.name }), a.name);
+}
+
+/** Show: the program's windows back on screen and in front. A tray program has none to show. */
+function showApp(a) {
+  return act(`show:${a.id}`, () => api(`/api/apps/${enc(a.id)}/show`, "POST", {}),
+    (r) => (r?.shown ? [t("board.did.show", { name: a.name })] : [t("board.noWindow", { name: a.name }), "warn"]), a.name);
 }
 
 function forceClose(a, r) {
@@ -971,7 +983,7 @@ function renderEdit() {
   });
   const onClose = select(["default", "leave", "close"].map((k) => [k, t(`edit.onClose.${k}`)]), d.on_obs_close, (v) => (d.on_obs_close = v));
   const args = h("textarea", { rows: "3", spellcheck: "false", value: d.args.join("\n"), oninput: (e) => (d.args = lines(e.target.value)) });
-  const advancedErrors = Object.keys(errs).some((k) => k && k !== "name" && k !== "path");
+  const advancedErrors = Object.keys(errs).some((k) => k && k !== "name" && k !== "path" && k !== "window");
   const section = (key, ...fields) => h("section", { class: "program-section" }, h("h3", { text: t(key) }), ...fields);
   box.replaceChildren(
     h("form", { class: "stack", novalidate: true, onsubmit: (e) => {
@@ -988,15 +1000,20 @@ function renderEdit() {
           }
         }), t("edit.pathHint"), errs),
         checkField(t("edit.enabled"), d.enabled, (v) => (d.enabled = v), t("edit.enabledHint")),
-        checkField(t("edit.admin"), d.run_as_admin, (v) => (d.run_as_admin = v), t("edit.adminHint"))),
+        checkField(t("edit.admin"), d.run_as_admin, (v) => (d.run_as_admin = v), t("edit.adminHint")),
+        h("div", { class: `field${errs.window ? " has-error" : ""}`, "data-field": "window" }, h("span", { class: "label", text: t("edit.window") }),
+          radios("edit-window", t("edit.window"), ["normal", "minimized", "hidden"].map((w) => [w, t(`edit.window.${w}`)]), d.window, (v) => {
+            d.window = v;
+            $("#edit-window-hint").textContent = t(`edit.window.${v}Hint`);
+          }),
+          h("span", { class: "hint", id: "edit-window-hint", text: t(`edit.window.${d.window}Hint`) }),
+          ...(errs.window ?? []).map((m) => h("span", { class: "hint tone-bad", text: m })))),
       h("details", { class: "program-advanced", open: advancedErrors || box.querySelector(".program-advanced")?.open },
         h("summary", { text: t("edit.advanced") }),
         h("div", { class: "program-options" },
           section("edit.section.launch",
             field("cwd", t("edit.cwd"), text("cwd", { class: "mono-input", spellcheck: "false" }), t("edit.cwdHint"), errs),
             field("args", t("edit.args"), args, t("edit.argsHint"), errs),
-            h("div", { class: `field${errs.window ? " has-error" : ""}` }, h("span", { class: "label", text: t("edit.window") }), radios("edit-window", t("edit.window"), [["normal", t("edit.window.normal")], ["minimized", t("edit.window.minimized")]], d.window, (v) => (d.window = v)),
-              ...(errs.window ?? []).map((m) => h("span", { class: "hint tone-bad", text: m }))),
             field("open_url", t("edit.openUrl"), text("open_url", { class: "mono-input", spellcheck: "false", inputmode: "url", placeholder: "http://127.0.0.1:…" }), t("edit.openUrlHint"), errs)),
           section("edit.section.start",
             field("wait.kind", t("edit.wait"), kind, t("edit.waitHint"), errs),

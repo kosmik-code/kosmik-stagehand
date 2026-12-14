@@ -139,8 +139,15 @@ impl Updates {
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
             let _ = std::fs::write(&me.flag, "");
-            // On success this doesn't return: the installer takes over and the process exits.
-            let result = update.download_and_install(|_, _| {}, || {}).await;
+            // On success this doesn't return: the installer takes over and the process exits, so the
+            // windows Stagehand hid come back first.
+            let result = match update.download(|_, _| {}, || {}).await {
+                Ok(bytes) => {
+                    me.server.release_windows();
+                    update.install(bytes)
+                }
+                Err(e) => Err(e),
+            };
             let _ = std::fs::remove_file(&me.flag);
             let e = result.err().map(|e| e.to_string()).unwrap_or_else(|| "the installer did not start".into());
             log::line(format!("[update] install failed: {e}"));
